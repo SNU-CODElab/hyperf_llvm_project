@@ -11483,6 +11483,8 @@ def err_omp_reduction_task_not_parallel_or_worksharing : Error<
   " worksharing constructs">;
 def err_omp_expected_array_alloctraits : Error<
   "expected constant sized array of 'omp_alloctrait_t' elements, not %0">;
+def err_omp_expected_struct_allotraits : Error<
+  "expected constant struct information of 'omp_alloctrait_t' elements, not %0">;
 def err_omp_predefined_allocator_with_traits : Error<
   "predefined allocator cannot have traits specified">;
 def note_omp_predefined_allocator : Note<
@@ -11526,6 +11528,12 @@ def err_omp_clause_requires_dispatch_construct : Error<
   "'%0' clause requires 'dispatch' context selector">;
 def err_omp_append_args_with_varargs : Error<
   "'append_args' is not allowed with varargs functions">;
+def err_omp_mismatched_var_and_size : Error<
+  "The number of variables and sizes in 'tvm_arr_size' clause must match">;
+def err_omp_mismatched_struct_var_and_size : Error<
+  "The number of variables and sizes in 'struct_info' clause must match">;
+def err_omp_mismatched_var_and_type : Error<
+  "The number of variables and variable types in 'struct_info' clause must match">;
 def err_openmp_vla_in_task_untied : Error<
   "variable length arrays are not supported in OpenMP tasking regions with 'untied' clause">;
 def warn_omp_unterminated_declare_target : Warning<

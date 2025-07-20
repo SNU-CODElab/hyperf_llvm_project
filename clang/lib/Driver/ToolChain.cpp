@@ -286,7 +286,7 @@ ToolChain::getMultilibFlags(const llvm::opt::ArgList &Args) const {
     Result.push_back("-frtti");
 
   if (getExceptionsMode() == ToolChain::ExceptionsMode::EM_Disabled)
-    Result.push_back("-fno-exceptions");
+    Result.push_back("-fexceptions");
   else
     Result.push_back("-fexceptions");
 

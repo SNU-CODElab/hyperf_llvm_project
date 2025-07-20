@@ -37,6 +37,32 @@
 #include "llvm/Support/AtomicOrdering.h"
 #include "llvm/Support/Debug.h"
 #include <optional>
+#include <regex>
+#undef LOG
+#undef LOG_FATAL
+#include <dlpack/dlpack.h>
+#include <tvm/runtime/module.h>
+#include <tvm/runtime/packed_func.h>
+#include <tvm/runtime/registry.h>
+#include <tvm/runtime/object.h> 
+#include <tvm/tir/stmt.h>
+#include <tvm/tir/op.h>
+#include <tvm/tir/expr.h>
+#include <tvm/tir/buffer.h>
+#include <tvm/tir/function.h>
+#include <tvm/tir/stmt_functor.h>
+#include <tvm/tir/expr_functor.h>
+#include <tvm/runtime/logging.h> 
+#include <tvm/ir/module.h>
+#include <tvm/arith/analyzer.h> 
+
+#include <tvm/tir/transform.h>
+#include <tvm/ir/transform.h>
+
+
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/StmtCXX.h"
+
 using namespace clang;
 using namespace CodeGen;
 using namespace llvm::omp;
@@ -44,7 +70,7 @@ using namespace llvm::omp;
 #define TTL_CODEGEN_TYPE "target-teams-loop-codegen"
 
 static const VarDecl *getBaseDecl(const Expr *Ref);
-
+static int EmitAutotuneOMPParallelDirectiveCallCount = 0;
 namespace {
 /// Lexical scope for OpenMP executable constructs, that handles correct codegen
 /// for captured expressions.
@@ -629,6 +655,4100 @@ static llvm::Function *emitOutlinedFunctionPrologue(
   return F;
 }
 
+
+void PrintCapturedStmt(const CapturedStmt *CS) {
+  if (!CS) {
+    llvm::errs() << "CapturedStmt is null.\n";
+    return;
+  }
+
+  llvm::errs() << "CapturedStmt:\n";
+
+  // 캡처된 변수 목록 출력
+  // llvm::errs() << "Captured Variables:\n";
+  for (const auto &Capture : CS->captures()) {
+    if (Capture.capturesVariable()) {
+      llvm::errs() << "Variable: " << Capture.getCapturedVar()->getName() << "\n";
+    } else if (Capture.capturesThis()) {
+      llvm::errs() << "Capture 'this' pointer\n";
+    } else if (Capture.capturesVariableByCopy()) {
+      llvm::errs() << "Variable by Copy: " << Capture.getCapturedVar()->getName() << "\n";
+    } else {
+      llvm::errs() << "Unknown capture kind\n";
+    }
+  }
+
+
+
+  // 캡처된 문장의 본문 출력
+  llvm::errs() << "Captured Body:\n";
+  CS->printPretty(llvm::errs(), nullptr, PrintingPolicy(LangOptions()));
+  llvm::errs() << "\n";
+}
+
+void printSingleStmt(const Stmt *S,  bool &found) {
+    if (!S || found)
+        return;
+
+    // Print the current statement for debugging purposes
+    S->dumpColor();
+
+    // Mark that we have found and printed the node
+    found = true;
+}
+
+
+
+
+void printMatrixHierarchically(const std::vector<std::vector<std::string>> &matrix, int currentLevel, int parentPid) {
+    for (const auto &entry : matrix) {
+        int level = std::stoi(entry[entry.size() - 3]);
+        int pid = std::stoi(entry[entry.size() - 2]);
+        int parent = std::stoi(entry[entry.size() - 1]);
+        // std::cout << "level: " << level << " pid: " << pid << " parent: " << parent << std::endl;
+        if (level == currentLevel && parent == parentPid && entry[0] != "Unknown") {
+            // 현재 엔트리를 출력
+            for (int i = 0; i < level; ++i) {
+                std::cout << "  "; // 레벨에 따라 들여쓰기
+            }
+            for (size_t i = 0; i < entry.size() - 3; ++i) {
+                std::cout << entry[i] << " ";
+            }
+            std::cout << std::endl;
+
+            // 자식 엔트리를 재귀적으로 출력
+            printMatrixHierarchically(matrix, currentLevel + 1, pid);
+        }
+    }
+}
+
+
+void traverseAndPrintSingleStmt(const Stmt *S, bool &found) {
+    if (!S || found)
+        return;
+
+    // Visit the current node
+    printSingleStmt(S, found);
+
+    // Recursively visit all children of the current statement
+    for (const Stmt *Child : S->children()) {
+        traverseAndPrintSingleStmt(Child, found);
+    }
+}
+
+tvm::tir::Stmt CreateTIRForLoop(const ForStmt *FS) {
+    // Extract the loop variable, start, end, and increment
+    tvm::tir::Var loop_var("i", tvm::DataType::Int(32)); // Assuming loop variable is "i"
+    tvm::PrimExpr start = tvm::IntImm(tvm::DataType::Int(32), 0); // Assuming loop starts at 0
+    tvm::PrimExpr end = tvm::IntImm(tvm::DataType::Int(32), 10); // Assuming loop ends at 10
+
+    // Create the body of the loop
+    tvm::tir::Stmt body = tvm::tir::Evaluate(tvm::IntImm(tvm::DataType::Int(32), 0)); // Placeholder for actual body
+    // body = tvm::tir::LetStmt(loop_var, increment, body);
+    // Create the For node using the constructor
+    return tvm::tir::For(loop_var, start, end, tvm::tir::ForKind::kSerial, body);
+}
+
+class StructInfoManager {
+private:
+    std::vector<std::string> SaveStructNames;
+    StructInfoManager() = default; // Private constructor to prevent instantiation
+public:
+    // Get the singleton instance
+    static StructInfoManager& getInstance() {
+        static StructInfoManager instance;
+        return instance;
+    }
+    // Delete copy constructor and assignment operator
+    StructInfoManager(const StructInfoManager&) = delete;
+    StructInfoManager& operator=(const StructInfoManager&) = delete;
+    // Access StructName
+    void setStructName(const std::string& structName) {
+        // if (std::find(SaveStructNames.begin(), SaveStructNames.end(), structName) == SaveStructNames.end()) {
+            SaveStructNames.push_back(structName);
+        // }
+    }
+    const std::vector<std::string>& getStructNames() const {
+        return SaveStructNames;
+    }
+    // Clear StructName
+    void clear() {
+        SaveStructNames.clear();
+    }
+};
+
+void SaveInputParamsToFile(tvm::runtime::Array<tvm::tir::Var> input_params, const tvm::runtime::Map<tvm::tir::Var, tvm::tir::Buffer>& buffers,  std::map<std::string, clang::QualType> VarTypeMap , const std::string& filename) {
+    std::ofstream file;
+    auto& Manager = StructInfoManager::getInstance();
+    // EmitAutotuneOMPParallelDirectiveCallCount가 0이면 새 파일 생성, 그렇지 않으면 이어서 작성
+    if (EmitAutotuneOMPParallelDirectiveCallCount == 0) {
+        file.open(filename, std::ios::out); // 새로 생성 (기존 내용 덮어쓰기)
+        if (file.is_open()) {
+            std::cout << "File created: " << filename << std::endl;
+        } else {
+            std::cerr << "Failed to open file for writing." << std::endl;
+            return;
+        }
+    } else {
+        file.open(filename, std::ios::app); // 이어서 작성
+        if (file.is_open()) {
+            std::cout << "Appending to file: " << filename << std::endl;
+        } else {
+            std::cerr << "Failed to open file for appending." << std::endl;
+            return;
+        }
+    }
+
+    auto DataTypeToString = [](const tvm::runtime::DataType& dtype) -> std::string {
+        std::ostringstream oss;
+        switch (dtype.code()) {
+            case kDLInt:    oss << "kDLInt"; break;
+            case kDLUInt:   oss << "kDLUInt"; break;
+            case kDLFloat:  oss << "kDLFloat"; break;
+            default:        oss << "unknown"; break;
+        }
+        oss << dtype.bits();
+        if (dtype.lanes() > 1) {
+            oss << "x" << dtype.lanes();
+        }
+        return oss.str();
+    };
+
+    // 버퍼 맵을 순회하면서 변수 이름과 버퍼의 모양을 추출
+    for (const auto& var : input_params) {
+        if (buffers.find(var) != buffers.end()) {
+            const auto& buffer = buffers[var];
+            //print buffer type
+            std::string var_name = var->name_hint;
+            std::string shape_str = "{";
+            std::string dtype_str = DataTypeToString(buffer->dtype);
+            std::cout << "Variable Name: " << var_name << ", Shape: " << buffer->shape << ", Data Type: " << dtype_str << std::endl;
+            const auto& structNames = Manager.getStructNames();
+            if (!structNames.empty()) {
+                for (const auto& structName : structNames) {
+                    size_t pos = var_name.find(structName + "_");
+                    if (pos != std::string::npos) {
+                        var_name.replace(pos + structName.size(), 1, ".");
+                        break;
+                    }
+                }
+            }
+            // Extract buffer shape information
+            bool first = true;
+            for (const auto& dim : buffer->shape) {
+                if (!first) shape_str += ", ";
+                shape_str += std::to_string(dim.as<tvm::IntImmNode>()->value);
+                first = false;
+            }
+            shape_str += "}";
+            std::cout << "shape_str: " << shape_str << std::endl;
+            // Record variable name, shape, and data type to file
+            file << "Fuction Name: main" << std::to_string(EmitAutotuneOMPParallelDirectiveCallCount)
+                 << ", Variable Name: " << var_name 
+                 << ", Shape: " << shape_str 
+                 << ", Data Type: " << dtype_str 
+                 << ", Buffer type: " << VarTypeMap[var_name].getAsString()
+                 << std::endl;
+        }
+    }
+    std::cout << "Input parameters saved to file: " << filename << std::endl;
+
+    file.close();
+}
+
+
+class ReductionChecker : public tvm::tir::ExprFunctor<void(const tvm::PrimExpr&)> {
+public:
+    bool found;                          // 리덕션이 발견되었는지 여부
+    const tvm::PrimExpr& lhs_expr;       // 검사할 LHS 표현식
+    std::string target_op_type;  
+    // 생성자: 검사할 LHS 표현식을 초기화
+    ReductionChecker(const tvm::PrimExpr& lhs, std::string op_type)
+        : found(false), lhs_expr(lhs), target_op_type(op_type) {}
+
+    // operator() 오버라이드: 표현식을 방문
+    void operator()(const tvm::PrimExpr& expr) {
+        VisitExpr(expr);
+    }
+
+protected:
+    // AddNode 방문자 오버라이드
+    void VisitExpr_(const tvm::tir::AddNode* node) override {
+        if (target_op_type == "Add") {
+            CheckReduction(node->a);
+            CheckReduction(node->b);
+        }
+    }
+
+    // SubNode 방문자 오버라이드
+    void VisitExpr_(const tvm::tir::SubNode* node) override {
+        if (target_op_type == "Sub") {
+            CheckReduction(node->a);
+            CheckReduction(node->b);
+        }
+    }
+
+    // MulNode 방문자 오버라이드
+    void VisitExpr_(const tvm::tir::MulNode* node) override {
+        if (target_op_type == "Mul") {
+            CheckReduction(node->a);
+            CheckReduction(node->b);
+        }
+    }
+
+    // DivNode 방문자 오버라이드
+    // void VisitExpr_(const tvm::tir::DivNode* node) override {
+    //     CheckReduction(node->a);
+    //     CheckReduction(node->b);
+    // }
+
+    // MinNode 방문자 오버라이드
+    void VisitExpr_(const tvm::tir::MinNode* node) override {
+        if (target_op_type == "Min") {
+            CheckReduction(node->a);
+            CheckReduction(node->b);
+        }
+    }
+
+    // MaxNode 방문자 오버라이드
+    void VisitExpr_(const tvm::tir::MaxNode* node) override {
+        if (target_op_type == "Max") {
+            CheckReduction(node->a);
+            CheckReduction(node->b);
+        }
+    }
+
+
+
+
+private:
+//이부분 부터 수정, 같은데 찾지를 못함
+    bool StructuralEqual(const tvm::PrimExpr& a, const tvm::PrimExpr& b) {
+        if (a->dtype != b->dtype) return false;
+
+        // VarNode
+        else if (auto var_a = a.as<tvm::tir::VarNode>()) {
+            auto var_b = b.as<tvm::tir::VarNode>();
+            return var_a->name_hint == var_b->name_hint;
+        }
+
+        // BufferLoadNode
+        else if (auto buf_a = a.as<tvm::tir::BufferLoadNode>()) {
+            auto buf_b = b.as<tvm::tir::BufferLoadNode>();
+            //print buffer load node
+            return buf_a->buffer.same_as(buf_b->buffer) && 
+                  StructuralEqual(buf_a->indices[0], buf_b->indices[0]); // 필요에 따라 확장
+            
+        }
+        else if (auto interger_a = a.as<tvm::tir::IntImmNode>()) {
+            auto interger_b = b.as<tvm::tir::IntImmNode>();
+            return interger_a->value == interger_b->value;
+        }
+        else if (auto float_a = a.as<tvm::tir::FloatImmNode>()) {
+            auto float_b = b.as<tvm::tir::FloatImmNode>();
+            return float_a->value == float_b->value;
+        }
+        else if (auto cast_a = a.as<tvm::tir::CastNode>()) {
+            auto cast_b = b.as<tvm::tir::CastNode>();
+            return cast_a->dtype == cast_b->dtype && 
+                  StructuralEqual(cast_a->value, cast_b->value);
+        }
+        // 기본 노드 타입 처리
+        else {
+            return false;
+        }
+    }
+
+
+    // lhs_expr와 비교하여 리덕션 연산인지 확인하는 함수
+    void CheckReduction(const tvm::PrimExpr& expr) {
+        // LHS 표현식과 같은 표현식이 있는지 확인
+        //expr이 declref나 arrayref인지 확인
+        if (auto declref = expr.as<tvm::tir::VarNode>()) {
+            std::cout << "CheckReduction: " << expr << "\n";
+            std::cout << "lhs_expr: " << lhs_expr << "\n";
+            if (StructuralEqual(expr, lhs_expr)) {
+                std::cout << "Found Reduction\n";
+                found = true;
+            }
+        } else if (auto arrayref = expr.as<tvm::tir::BufferLoadNode>()) {
+            std::cout << "CheckReduction: " << expr << "\n";
+            std::cout << "lhs_expr: " << lhs_expr << "\n";
+            if (StructuralEqual(expr, lhs_expr)) {
+                std::cout << "Found Reduction\n";
+                found = true;
+            }
+        } else {
+            // LHS 표현식과 다른 표현식이면 하위 표현식 방문
+            VisitExpr(expr);
+        }
+    }
+};
+
+
+
+class BlockInitMutator : public tvm::tir::StmtMutator {
+public:
+    explicit BlockInitMutator(const std::map<std::string, tvm::tir::Stmt>& init_stmt_map, std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>>& axis_map, std::map<std::string, std::pair<tvm::tir::Var ,tvm::Range>>& range_map)
+        : init_stmt_map_(init_stmt_map) , axis_map_(axis_map), range_map_(range_map){}
+          tvm::tir::Stmt VisitStmt_(const tvm::tir::BlockRealizeNode* realize) override {
+              // 기존 BlockRealizeNode 가져오기
+              auto realize_node = tvm::GetRef<tvm::tir::BlockRealize>(realize);
+
+              // BlockRealizeNode와 연관된 Block 가져오기
+              auto block = realize_node->block.as<tvm::tir::BlockNode>();
+              if (!block) {
+                  LOG(FATAL) << "BlockRealize does not have a valid Block";
+              }
+
+              // 블록 이름 확인
+              const std::string& block_name = block->name_hint;
+
+              // "reduction_block:" 로 시작하는지 확인
+              static const std::string kReductionPrefix = "reduction_block:";
+              if (block_name.rfind(kReductionPrefix, 0) == 0) {
+                  // "reduction_block:" 이후의 문자열 추출
+                  std::string keys_string = block_name.substr(kReductionPrefix.size());
+                  std::cout << "Keys String: " << keys_string << std::endl;
+
+                  // 키들을 저장할 벡터
+                  std::vector<std::string> keys;
+
+                  // std::stringstream과 std::getline을 사용해 '|' 기준으로 분리
+                  std::stringstream ss(keys_string);
+                  std::string key;
+                  while (std::getline(ss, key, '|')) {
+                      // 공백 제거 (앞뒤 모두)
+                      key.erase(0, key.find_first_not_of(" \t\n\r")); // 앞 공백 제거
+                      key.erase(key.find_last_not_of(" \t\n\r") + 1); // 뒤 공백 제거
+                      if (!key.empty()) {
+                          keys.push_back(key);
+                      }
+                  }
+
+                  for(const auto& key : keys) {
+                      std::cout << "Key: " << key << std::endl;
+                  }
+
+
+                  // Block 수정
+                  auto new_block = tvm::runtime::make_object<tvm::tir::BlockNode>(*block);
+                  std::vector<tvm::tir::IterVar> iter_vars;
+                  std::vector<tvm::PrimExpr> iter_values;
+                  std::unordered_map<tvm::tir::Var, tvm::tir::IterVarType, tvm::ObjectPtrHash, tvm::ObjectPtrEqual> existing_vars;
+                  std::unordered_set<tvm::tir::Var, tvm::ObjectPtrHash, tvm::ObjectPtrEqual> removed_vars;
+                  // 필요한 초기화 구문 추가
+                  for (const auto& key : keys) {
+                      auto it = init_stmt_map_.find(key);
+                      if (it != init_stmt_map_.end()) {
+                          std::cout << "Init Stmt: " << it->second << std::endl;
+                          if (new_block->init.defined()) {
+                              new_block->init = tvm::tir::SeqStmt({new_block->init.value(), it->second});
+                          } else {
+                              new_block->init = it->second;
+                          }
+                      }
+
+                      auto axis_it = axis_map_.find(key);
+                      if (axis_it != axis_map_.end()) {
+                          // Spatial axis
+                          for (auto& axis_name : axis_it->second.first) {
+                              auto metadata_it = range_map_.find(axis_name);
+                              if (metadata_it == range_map_.end()) {
+                                  LOG(FATAL) << "Spatial axis_name: " << axis_name << " not found in range_map_";
+                              } else {
+                                  auto var = metadata_it->second.first;
+
+                                  // 이미 제거된 변수인지 확인
+                                  if (removed_vars.count(var) > 0) {
+                                      continue; // 제거된 변수는 처리하지 않음
+                                  }
+
+                                  // 기존 변수에 있는지 확인
+                                  auto existing_it = existing_vars.find(var);
+                                  if (existing_it != existing_vars.end()) {
+                                      // 타입이 같은 경우 아무 작업도 하지 않음
+                                      if (existing_it->second == tvm::tir::IterVarType::kDataPar) {
+                                          continue; // 같은 타입으로 이미 추가됨
+                                      }
+                                      iter_vars.erase(std::remove_if(iter_vars.begin(), iter_vars.end(),[&var](const tvm::tir::IterVar& iter_var) {return tvm::runtime::ObjectPtrEqual()(iter_var->var, var);}),iter_vars.end());
+                                      iter_values.erase(std::remove_if(iter_values.begin(), iter_values.end(),[&var](const tvm::PrimExpr& expr) {return tvm::runtime::ObjectPtrEqual()(expr, var);}),iter_values.end());
+                                      // 타입이 다르면 제거하고 앞으로 추가하지 않음
+                                      existing_vars.erase(existing_it); // existing_vars에서 제거
+                                      removed_vars.insert(var);         // 제거된 변수로 추가
+                                      continue;
+                                  }
+
+                                  // 새 IterVar 추가
+                                  auto iter_var_node = tvm::runtime::make_object<tvm::tir::IterVarNode>();
+                                  iter_var_node->var = var;
+                                  iter_var_node->dom = metadata_it->second.second;
+                                  iter_var_node->iter_type = tvm::tir::IterVarType::kDataPar;
+                                  iter_vars.push_back(tvm::tir::IterVar(iter_var_node));
+                                  iter_values.push_back(var);
+
+                                  // 기존 변수에 추가
+                                  existing_vars[var] = tvm::tir::IterVarType::kDataPar;
+                              }
+                          }
+
+                          // Reduction axis
+                          for (auto& axis_name : axis_it->second.second) {
+                              auto metadata_it = range_map_.find(axis_name);
+                              if (metadata_it == range_map_.end()) {
+                                  LOG(FATAL) << "Reduction axis_name: " << axis_name << " not found in range_map_";
+                              } else {
+                                  auto var = metadata_it->second.first;
+
+                                  // 이미 제거된 변수인지 확인
+                                  if (removed_vars.count(var) > 0) {
+                                      continue; // 제거된 변수는 처리하지 않음
+                                  }
+
+                                  // 기존 변수에 있는지 확인
+                                  auto existing_it = existing_vars.find(var);
+                                  if (existing_it != existing_vars.end()) {
+                                      // 타입이 같은 경우 아무 작업도 하지 않음
+                                      if (existing_it->second == tvm::tir::IterVarType::kCommReduce) {
+                                          continue; // 같은 타입으로 이미 추가됨
+                                      }
+                                      iter_vars.erase(std::remove_if(iter_vars.begin(), iter_vars.end(),[&var](const tvm::tir::IterVar& iter_var) {return tvm::runtime::ObjectPtrEqual()(iter_var->var, var);}),iter_vars.end());
+                                      iter_values.erase(std::remove_if(iter_values.begin(), iter_values.end(),[&var](const tvm::PrimExpr& expr) {return tvm::runtime::ObjectPtrEqual()(expr, var);}),iter_values.end());
+                                      // 타입이 다르면 제거하고 앞으로 추가하지 않음
+                                      existing_vars.erase(existing_it); // existing_vars에서 제거
+                                      removed_vars.insert(var);         // 제거된 변수로 추가
+                                      continue;
+                                  }
+
+                                  // 새 IterVar 추가
+                                  auto iter_var_node = tvm::runtime::make_object<tvm::tir::IterVarNode>();
+                                  iter_var_node->var = var;
+                                  iter_var_node->dom = metadata_it->second.second;
+                                  iter_var_node->iter_type = tvm::tir::IterVarType::kCommReduce;
+                                  iter_vars.push_back(tvm::tir::IterVar(iter_var_node));
+                                  iter_values.push_back(var);
+
+                                  // 기존 변수에 추가
+                                  existing_vars[var] = tvm::tir::IterVarType::kCommReduce;
+                              }
+                          }
+                      } else {
+                          LOG(FATAL) << "Key: " << key << " not found in axis_map_";
+                      }
+                  }
+                  // 모든 키 처리 후 결과 반환
+                //   if (iter_vars.empty()) {
+                //       LOG(FATAL) << "IterVars is empty for all block keys.";
+                //   }
+
+                  new_block->iter_vars = iter_vars;
+
+                  // 새 BlockRealizeNode 생성
+                  auto new_realize = tvm::runtime::make_object<tvm::tir::BlockRealizeNode>();
+                  new_realize->iter_values = iter_values;
+                  new_realize->predicate = realize_node->predicate; // 기존의 predicate 유지
+                  new_realize->block = tvm::tir::Block(new_block);
+
+                  return tvm::tir::BlockRealize(new_realize);
+              }
+
+              // 기본 처리
+              return tvm::tir::StmtMutator::VisitStmt_(realize);
+          }
+private:
+    const std::map<std::string, tvm::tir::Stmt>& init_stmt_map_;
+    const std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>>& axis_map_;
+    const std::map<std::string, std::pair<tvm::tir::Var ,tvm::Range>>& range_map_;
+};
+
+
+
+// Function to check if a PrimExpr contains array access with variables in IndexVarMap
+bool HasArrayAccessWithIndexVar(const tvm::PrimExpr& expr, const std::map<std::string, tvm::tir::Var>& index_var_map) {
+    bool found_array_access = false;
+
+    // Visitor function to traverse the AST
+    auto visitor = [&found_array_access, &index_var_map](const tvm::ObjectRef& node) {
+        if (const auto* buffer_load = node.as<tvm::tir::BufferLoadNode>()) {
+            // Check indices of BufferLoad
+            for (const auto& index : buffer_load->indices) {
+                if (const auto* var_node = index.as<tvm::tir::VarNode>()) {
+                    if (index_var_map.find(var_node->name_hint) != index_var_map.end()) {
+                        found_array_access = true;
+                        return;
+                    }
+                }
+            }
+        } 
+    };
+
+    // Use PostOrderVisit to traverse the expression
+    tvm::tir::PostOrderVisit(expr, visitor);
+
+    return found_array_access;
+}
+
+
+
+
+using ExprOrStmt = std::variant<tvm::PrimExpr, tvm::tir::Stmt>; 
+
+class TIRGeneratingVisitor : public ConstStmtVisitor<TIRGeneratingVisitor, ExprOrStmt> {
+public:
+
+    ExprOrStmt VisitIntegerLiteral(const IntegerLiteral *IL) {
+        int value = IL->getValue().getSExtValue(); // 정수 값 추출
+        return tvm::IntImm(tvm::DataType::Int(32), value); // 32비트 정수 리터럴 생성
+    }
+
+    
+    ExprOrStmt VisitFloatingLiteral(const FloatingLiteral *FL) {
+        // type확인 double인지 float인지
+        llvm::errs() << "FloatingLiteral: " ;
+        
+        if (FL->getType()->isSpecificBuiltinType(clang::BuiltinType::Double)) {
+            double value = FL->getValue().convertToDouble(); // 부동소수점 값 추출
+            return tvm::FloatImm(tvm::DataType::Float(64), value); // 64비트 부동소수점 리터럴 생성
+        }
+        else if (FL->getType()->isSpecificBuiltinType(clang::BuiltinType::Float)) {
+          double value = FL->getValue().convertToDouble(); // 부동소수점 값 추출  
+          return tvm::FloatImm(tvm::DataType::Float(32), value); // 32비트 부동소수점 리터럴 생성
+        }
+    }
+    
+    ExprOrStmt VisitCXXBoolLiteralExpr(const CXXBoolLiteralExpr *BLE) {
+        bool value = BLE->getValue(); // 부울 값 추출
+        if (value)
+            return tvm::IntImm(tvm::DataType::UInt(32), 1); // 참 리터럴 생성
+        else
+            return tvm::IntImm(tvm::DataType::UInt(32), 0); // 거짓 리터럴 생성
+    }
+
+    ExprOrStmt VisitAttributedStmt(const AttributedStmt *AS) {
+        return Visit(AS->getSubStmt());
+    }
+
+    ExprOrStmt VisitDeclRefExpr(const DeclRefExpr *DRE) {
+        std::string varName = DRE->getDecl()->getNameAsString();
+
+        // VarMap에서 변수 검색
+        auto varIt = BufferMap.find(varName);
+        if (varIt != BufferMap.end()) {
+            tvm::tir::Buffer buffer = varIt->second;
+
+            if (buffer->shape.size() == 1) {
+                if (const tvm::tir::IntImmNode* size = buffer->shape[0].as<tvm::tir::IntImmNode>()) {
+                    if (size->value == 1) {
+                        return tvm::tir::BufferLoad(buffer, {0});
+                    }
+                }
+            }
+            // 크기가 1보다 크면 buffer->data 반환
+            std::cout << "BufferLoad data: " << buffer->data << std::endl;
+            return buffer->data;
+          
+        }else{
+            auto IndexVarIt = IndexVarMap.find(varName);
+            if(IndexVarIt != IndexVarMap.end()){
+                std::cout << "IndexVarIt: " << IndexVarIt->second << std::endl;
+                return IndexVarIt->second;
+            }
+      
+            else{
+                std::cout << "Variable with name " << varName << " not found" << std::endl;
+                tvm::DataType dtype = DRE->getType()->isIntegerType() ? tvm::DataType::Int(32) : tvm::DataType::Float(32);
+                tvm::tir::Var var(varName,dtype);
+                input_param_tmp[varName] = var;
+                tvm::tir::Buffer buffer = tvm::tir::decl_buffer({1}, dtype, varName);
+                input_param_buffer_tmp[var] = buffer;
+                BufferMap[varName] = buffer;
+                change_var[var] = false;
+                return tvm::tir::BufferLoad(buffer, {0});
+
+
+                
+            }
+        }
+        
+        // 변수를 찾지 못했을 경우 예외 발생
+        throw std::runtime_error("Variable with name " + varName + " not found");
+    }
+
+
+    ExprOrStmt VisitCallExpr(const CallExpr *CE) {
+      // 함수 이름 추출
+      const FunctionDecl *FD = CE->getDirectCallee();
+      std::string funcName = FD->getNameAsString();
+      llvm::errs() << "CallExpr: " << funcName << "\n";
+
+      // 함수의 반환 타입 추출
+      tvm::DataType dtype;
+      //print FD type
+      clang::QualType returnType = FD->getReturnType();
+
+      // 반환 타입에 대한 정보 출력 (디버깅 목적)
+      returnType.dump();
+
+      // 먼저 ElaboratedType을 확인하여 실제 타입으로 접근
+      const clang::Type* typePtr = returnType.getTypePtr();
+      while (true) {
+        // ElaboratedType 처리
+        if (const clang::ElaboratedType* elaboratedType = llvm::dyn_cast<clang::ElaboratedType>(typePtr)) {
+            typePtr = elaboratedType->getNamedType().getTypePtr();
+            continue;  // 다시 루프를 돌며 다음 타입을 확인
+        }
+
+        // TypedefType 처리
+        if (const clang::TypedefType* typedefType = llvm::dyn_cast<clang::TypedefType>(typePtr)) {
+            typePtr = typedefType->getDecl()->getUnderlyingType().getTypePtr();
+            continue;  // 다시 루프를 돌며 다음 타입을 확인
+        }
+
+        // 더 이상 ElaboratedType 또는 TypedefType이 아니면 벡터 타입 또는 스칼라 타입을 확인
+        break;
+      }
+
+      // VectorType을 처리하는 로직 추가
+      if (const clang::VectorType* vecType = llvm::dyn_cast<clang::VectorType>(typePtr)) {
+          // 벡터 타입의 기본 요소 타입 (예: float, int)
+          clang::QualType elementType = vecType->getElementType();
+          
+          // 벡터의 크기 (길이)
+          unsigned vectorLength = vecType->getNumElements();
+          
+          if (elementType->isDoubleType()){
+              dtype = tvm::DataType::Float(64, vectorLength);  // double 타입일 경우
+          }
+          else if (elementType->isFloatingType()) {
+              dtype = tvm::DataType::Float(32, vectorLength);  // float 타입일 경우
+          } else if (elementType->isIntegerType()) {
+              dtype = tvm::DataType::Int(32, vectorLength);  // int 타입일 경우
+          } else {
+              llvm::errs() << "Unsupported vector element type\n";
+          }
+          dtype = tvm::DataType::Handle();
+      }
+  
+      else if (typePtr->isIntegerType()) {
+          dtype = tvm::DataType::Int(32);  // int 타입일 경우
+      } 
+      else if (typePtr->isDoubleType()) {
+          dtype = tvm::DataType::Float(64);  // double 타입일 경우
+      }
+      else if (typePtr->isFloatingType()) {
+          dtype = tvm::DataType::Float(32);  // float 타입일 경우
+      } 
+      else {
+          //void
+          dtype = tvm::DataType::Void();
+          // llvm::errs() << "Unsupported return type\n";
+      }
+
+      // 함수 인자 추출 및 TIR 표현식으로 변환
+      tvm::Array<tvm::PrimExpr> args;  // std::vector 대신 tvm::Array 사용
+      for (const clang::Expr *arg : CE->arguments()) {
+          arg->dump();
+          args.push_back(std::get<tvm::PrimExpr>(Visit_Stmt(arg)));  // Visit_Stmt을 통해 각 인자를 TIR 표현식으로 변환
+      }
+
+      static const std::unordered_map<std::string, tvm::Op> math_funcs = {
+          {"sqrt", tvm::Op::Get("tir.sqrt")},
+          {"exp", tvm::Op::Get("tir.exp")},
+          {"log", tvm::Op::Get("tir.log")},
+          {"sin", tvm::Op::Get("tir.sin")},
+          {"cos", tvm::Op::Get("tir.cos")},
+          {"tan", tvm::Op::Get("tir.tan")},
+          {"asin", tvm::Op::Get("tir.asin")},
+          {"acos", tvm::Op::Get("tir.acos")},
+          {"atan", tvm::Op::Get("tir.atan")},
+          {"sinh", tvm::Op::Get("tir.sinh")},
+          {"cosh", tvm::Op::Get("tir.cosh")},
+          {"tanh", tvm::Op::Get("tir.tanh")}
+      };
+
+      if (math_funcs.find(funcName) != math_funcs.end() && args.size() == 1) {
+          // TVM 내장 수학 함수로 변환
+          tvm::PrimExpr math_expr = tvm::tir::Call(dtype, math_funcs.at(funcName), args);
+          std::cout << math_expr << std::endl;
+          return math_expr;
+      }
+      
+
+      // TVM에서 외부 함수를 호출하기 위해 GlobalVar 사용
+      // tvm::GlobalVar func_var = tvm::GlobalVar(funcName);
+
+      // CallNode 생성
+      // tvm::PrimExpr call_node = tvm::tir::Call(dtype, func_var, args);
+      // tvm::PrimExpr call_node = tvm::tir::Call(dtype, func_var, args, "call_extern");
+      args.insert(args.begin(), tvm::tir::StringImm(funcName));
+      tvm::PrimExpr call_node = tvm::tir::Call(dtype, tvm::Op::Get("tir.call_extern"), args);
+      
+      //print call_node
+      std::cout << call_node << std::endl;
+      if ( dtype == tvm::DataType::Void()){
+        //wrap in stmt
+        tvm::tir::Stmt stmt = tvm::tir::Evaluate(call_node);
+        return stmt;
+      }
+      else{
+        return call_node;
+      }
+
+  }
+
+    ExprOrStmt VisitUnaryOperator(const UnaryOperator *UO){
+      tvm::PrimExpr operand = std::get<tvm::PrimExpr>(Visit_Stmt(UO->getSubExpr()));
+      switch (UO->getOpcode()) {
+        case UO_Plus:
+          return operand;
+        case UO_Minus:
+          if (operand.dtype().is_int()) {
+            return tvm::tir::Sub(tvm::IntImm(operand.dtype(), 0), operand);
+          } else if (operand.dtype().is_float()) {
+            return tvm::tir::Sub(tvm::FloatImm(operand.dtype(), 0.0), operand);
+          }
+        case UO_LNot:
+          return tvm::tir::Not(operand);
+        case UO_AddrOf:
+          return operand;
+        default:
+          llvm::errs() << "Unsupported unary operator.\n";
+          return tvm::tir::Evaluate(tvm::IntImm(tvm::DataType::Int(32), 0));
+      }
+    }
+     
+
+    void PrintShape(const std::vector<tvm::PrimExpr>& shape) {
+        std::cout << "shape: [";
+        for (size_t i = 0; i < shape.size(); ++i) {
+            if (const auto* intImm = shape[i].as<tvm::IntImmNode>()) {
+                std::cout << intImm->value;
+            } else {
+                std::cout << "Dynamic";
+            }
+            if (i < shape.size() - 1) {
+                std::cout << ", ";
+            }
+        }
+        std::cout << "]" << std::endl;
+    }
+
+    ExprOrStmt VisitDeclStmt(const clang::DeclStmt *DS) {
+        // if (const VarDecl *VD = dyn_cast<const VarDecl>(DS->getSingleDecl())) {
+        for (const clang::Decl *decl : DS->decls()) {
+          // 각 선언을 VarDecl로 캐스팅 시도
+          if (const clang::VarDecl *VD = clang::dyn_cast<clang::VarDecl>(decl)) {
+              std::string varName = VD->getNameAsString();
+
+              //index var인지 확인
+              if (IndexVarMap.find(varName) != IndexVarMap.end()) {
+                  // input_param_tmp에서 삭제
+                  for (auto it = input_param_tmp.begin(); it != input_param_tmp.end(); ) {
+                      if (it->first == varName) {
+                          it = input_param_tmp.erase(it); // 요소를 제거하고, 다음 iterator를 반환
+                      } else {
+                          ++it; // 다음 요소로 이동
+                      }
+                  }
+                  // reduction 
+                  for (auto& [key, vec] : ReductionInitLoc) {
+                      //check if key have for_count after ":"
+                      if (key.find(":") != std::string::npos) {
+                          // ":" 이후의 문자열 추출
+                          std::string key_for_count = key.substr(key.find(":") + 1);
+                          // 추출한 문자열이 for_count와 같은지 확인
+                          if (key_for_count == std::to_string(for_count)) {
+                              vec.pop_back();
+                          }
+                      }
+                  }
+                  return tvm::tir::Evaluate(0);
+              }
+
+              // 데이터 타입 추출 및 버퍼 생성
+              tvm::DataType dtype;
+              clang::QualType qualType = VD->getType();
+              tvm::tir::Buffer buffer;
+              
+              // 정수 및 부동소수 타입
+              std::cout << "VarName: " << varName << std::endl;
+              // print qualType
+              qualType.dump();
+    
+
+              if (qualType->isIntegerType()) {
+                  if (qualType.isConstQualified()) {
+                    IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Int(32));
+                    if (VD->hasInit()) {
+                      //let
+                      tvm::PrimExpr initExpr = std::get<tvm::PrimExpr>(Visit_Stmt(VD->getInit()));
+                      tvm::tir::Stmt let = tvm::tir::LetStmt(IndexVarMap[varName], initExpr, tvm::tir::Evaluate(0));
+                      std::cout << "Let: " << let << std::endl;
+                      return let;
+                    }
+                  }
+                  dtype = tvm::DataType::Int(32);
+                  buffer = tvm::tir::decl_buffer({1}, dtype, varName);
+              } else if (qualType->isDoubleType()) {
+                  if (qualType.isConstQualified()) {
+                    IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Float(64));
+                    if (VD->hasInit()) {
+                      //let
+                      tvm::PrimExpr initExpr = std::get<tvm::PrimExpr>(Visit_Stmt(VD->getInit()));
+                      return tvm::tir::LetStmt(IndexVarMap[varName], initExpr, tvm::tir::Evaluate(0));
+                    }
+                  }
+                  dtype = tvm::DataType::Float(64);
+                  buffer = tvm::tir::decl_buffer({1}, dtype, varName);
+              } else if (qualType->isFloatingType()) {
+                  if (qualType.isConstQualified()) {
+                    IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Float(32));
+                    if (VD->hasInit()) {
+                      //let
+                      tvm::PrimExpr initExpr = std::get<tvm::PrimExpr>(Visit_Stmt(VD->getInit()));
+                      return tvm::tir::LetStmt(IndexVarMap[varName], initExpr, tvm::tir::Evaluate(0));
+                    }
+                  }
+                  dtype = tvm::DataType::Float(32);
+                  buffer = tvm::tir::decl_buffer({1}, dtype, varName);
+              }
+              // 배열 타입
+              else if (qualType->isArrayType()) {
+                  std::vector<tvm::PrimExpr> shape = GetShape(qualType);
+                  auto elementType = clang::QualType(qualType->getArrayElementTypeNoTypeQual(), 0);
+                  while (elementType->isArrayType()) {
+                      elementType = clang::QualType(elementType->getArrayElementTypeNoTypeQual(),0); 
+                  }
+                  dtype = GetDataType(elementType);
+                  buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+              }
+              // 벡터 타입
+              else if (qualType->isVectorType()) {
+                  const clang::VectorType *vecType = qualType->getAs<clang::VectorType>();
+                  if (vecType) {
+                      std::vector<tvm::PrimExpr> shape = {tvm::IntImm(tvm::DataType::Int(32), vecType->getNumElements())};
+
+                      // 벡터의 요소 타입을 가져오기
+                      auto elementType = vecType->getElementType();
+                      dtype = GetDataType(elementType);
+
+                      std::cout << "dtype: " << dtype << std::endl;
+                      PrintShape(shape);
+
+                      buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+                  }
+              }
+              // 포인터 타입
+              else if (qualType->isPointerType()) {
+                  if (!VD->hasInit()) {
+                    clang::QualType pointeeType = qualType->getPointeeType();
+                    if (pointeeType->isPointerType()) {
+                        tvm::tir::Var m("m", tvm::DataType::Int(32));
+                        tvm::tir::Var n("n", tvm::DataType::Int(32));
+
+                        // std::vector<tvm::PrimExpr> doublePointerShape = {tvm::tir::Any(), tvm::tir::Any()};
+                        std::vector<tvm::PrimExpr> doublePointerShape = {m, n};
+                        clang::QualType innerPointeeType = pointeeType->getPointeeType();
+                        dtype = GetDataType(innerPointeeType);
+                        std::cout << "dtype: " << dtype << std::endl;
+                        
+                        // 이중 포인터용 버퍼 선언
+                        buffer = tvm::tir::decl_buffer(doublePointerShape, dtype, varName);
+                    } 
+                    else{
+                        tvm::tir::Var m("m", tvm::DataType::Int(32));
+                        std::vector<tvm::PrimExpr> PointerShape = {m};
+                        // shape.push_back(tvm::tir::Any());
+                        dtype = GetDataType(qualType->getPointeeType());
+                        buffer = tvm::tir::decl_buffer(PointerShape, dtype, varName);
+                        std::cout << "dtype: " << dtype << std::endl;
+                    }
+                  }
+                  // 단일 포인터 처리
+                  else {
+                      std::cout << "VarName: " << varName << std::endl;
+                      tvm::DataType dtype = GetDataType( qualType->getPointeeType());
+                      std::cout << "dtype: " << dtype << std::endl;
+                      VD->getInit()->dump();
+  
+                      if (auto *arrayExpr = clang::dyn_cast<clang::ArraySubscriptExpr>(VD->getInit()->IgnoreImplicit())) {
+                        // 배열 뷰를 참조할 인덱스를 추출
+                      
+                        std::cout << "is view pointer" << std::endl;
+                        auto *baseExpr = arrayExpr->getBase()->IgnoreImplicit();
+                        auto *indexExpr = arrayExpr->getIdx()->IgnoreImplicit();
+                        baseExpr->dumpColor();
+                        indexExpr->dumpColor();
+                        // baseExpr이 배열임을 확인
+                        if (auto *baseArrayDecl = clang::dyn_cast<clang::DeclRefExpr>(baseExpr)) {
+                        // clang::QualType baseType = baseArrayDecl->getType();
+
+                        // // (1) indexExpr 에 해당하는 row 인덱스를 Var 로 가져오기
+                        // auto *IndexVarDecl = clang::dyn_cast<clang::DeclRefExpr>(indexExpr);
+                        // tvm::tir::Var rowIndex = IndexVarMap[IndexVarDecl->getDecl()->getNameAsString()];
+
+                        // // (2) 소스 버퍼: matrixValues (2차원으로 가정)
+                        // tvm::tir::Buffer sourceBuffer = BufferMap[baseArrayDecl->getDecl()->getNameAsString()];
+
+                        // // (3) 새로이 만들 cur_vals(=curValsBuffer)의 handle 변수(포인터용)
+                        // //     예: double* cur_vals;
+                        // tvm::tir::Var curValsVar(varName + "_handle", tvm::DataType::Handle());
+
+                        // // (4) &sourceBuffer[rowIndex, 0] 에 해당하는 PrimExpr
+                        // //     즉 (double*)&matrixValues[rowIndex][0]
+                        // tvm::PrimExpr handleExpr = tvm::tir::Call(
+                        //     tvm::DataType::Handle(),
+                        //     tvm::tir::builtin::address_of(),
+                        //     {tvm::tir::BufferLoad(sourceBuffer, {rowIndex, 0})}  // 첫 번째 원소의 주소
+                        // );
+
+                        // // (5) pointeeType 에 맞춰 shape 가져오기. 예: (1, num_cols) 혹은 (num_cols) 등
+                        // std::vector<tvm::PrimExpr> shape_pointer = GetShape(pointeeType);
+                        // // 예를 들어 shape_pointer[0] == num_cols 라고 가정
+
+                        // // (6) 새로이 만들 버퍼 curValsBuffer 선언. 예: float*, double* 등등
+                        // tvm::tir::Buffer curValsBuffer = tvm::tir::decl_buffer(
+                        //     shape_pointer,      // 예: {num_cols}
+                        //     dtype,              // 예: float32, float64
+                        //     varName             // 버퍼 이름: "cur_vals" 등
+                        // );
+
+                        // // (7) bufferObjectRef 로 변환
+                        // auto bufferObjectRef = tvm::runtime::Downcast<tvm::ObjectRef>(curValsBuffer);
+
+                        // // (8) "buffer_bind_scope" 로 AttrStmt 를 만든다.
+                        // //     Python 으로 치면 아래와 유사:
+                        // //       let curValsVar = &matrixValues[rowIndex][0]
+                        // //       attr [curValsBuffer] "buffer_bind_scope" = curValsVar {
+                        // //           // body...
+                        // //       }
+                        // //
+                        // //     여기서는 body 로 간단히 Evaluate(0) 를 씀
+                        // tvm::tir::Stmt bufferBindStmt = tvm::tir::AttrStmt(
+                        //     bufferObjectRef,          // 어떤 버퍼에?
+                        //     "buffer_bind_scope",      // 어떤 속성으로?
+                        //     curValsVar,               // 무엇과 bind?
+                        //     tvm::tir::Evaluate(0)     // AttrStmt 안의 body
+                        // );
+
+                        // // (9) LetStmt 로 curValsVar 에 handleExpr 할당 후,
+                        // //     AttrStmt(...) 를 body 로 둔 하나의 TIR Stmt 로 만든다.
+                        // tvm::tir::Stmt finalStmt = tvm::tir::LetStmt(
+                        //     curValsVar,        // Handle 변수 이름
+                        //     handleExpr,        // &sourceBuffer[rowIndex][0]
+                        //     bufferBindStmt     // LetStmt 의 body
+                        // );
+
+                        // // (10) 최종 반환
+                        // return finalStmt;
+                            clang::QualType baseType = baseArrayDecl->getType();
+
+                            // (1) indexExpr 에 해당하는 row 인덱스를 Var 로 가져오기
+                            auto *IndexVarDecl = clang::dyn_cast<clang::DeclRefExpr>(indexExpr);
+                            tvm::tir::Var rowIndex = IndexVarMap[IndexVarDecl->getDecl()->getNameAsString()];
+
+                            // (2) 소스 버퍼: matrixValues (2차원으로 가정)
+                            tvm::tir::Buffer sourceBuffer = BufferMap[baseArrayDecl->getDecl()->getNameAsString()];
+
+                            // (3) pointeeType 에 맞춰 shape 구하기
+                            //     예: pointeeType 이 double* 라면 shape = {num_cols} 등
+                            std::vector<tvm::PrimExpr> shape_pointer = GetShape(baseType);
+                            // 일단 shape_pointer[0]가 열 크기(예: num_cols)라고 가정
+                            // dtype 은 질문에서 이미 정해진 double (Float(64)) 등
+
+                            // (4) 새로이 만들 버퍼 curValsBuffer 선언 (match_buffer 에서 "view" 로 쓰일 버퍼)
+  
+                            buffer = tvm::tir::decl_buffer(
+                                {shape_pointer[1]},  // 예: {num_cols}
+                                dtype,          // 예: tvm::DataType::Float(64)
+                                varName         // 예: "cur_vals"
+                            );
+
+
+                            // tvm::tir::Var buffer_var(varName, tvm::PointerType(tvm::PrimType(dtype), ""), tvm::Span());
+                          //   tvm::tir::Buffer buffer = tvm::tir::Buffer(
+                          //   /* data           = */ buffer_var,
+                          //   /* dtype          = */ dtype,   // float64
+                          //   /* shape          = */ {shape_pointer[1]},                 // Array<PrimExpr>
+                          //   /* strides        = */ tvm::Array<tvm::PrimExpr>(),               // Array<PrimExpr>
+                          //   /* elem_offset    = */ tvm::PrimExpr(),                // PrimExpr
+                          //   /* name           = */ varName,
+                          //   /* data_alignment = */ 0,
+                          //   /* offset_factor  = */ 1,
+                          //   /* buffer_type    = */ tvm::tir::BufferType::kDefault, 
+                          //                          {}, 
+                          //                          tvm::Span()
+                          // );
+
+                            // (5) 매칭할 영역 (sourceBuffer[rowIndex, 0..shape_pointer[0]] 등)
+                            //     2D 버퍼에서 rowIndex번째 row, 열 0부터 extent=shape_pointer[0] 범위
+                            //     => i-th row, 0 <= col < shape_pointer[0]
+                            tvm::Array<tvm::Range> region{
+                                tvm::Range::FromMinExtent(rowIndex, 1),  // rowIndex..rowIndex+1
+                                tvm::Range::FromMinExtent(0, shape_pointer[1])
+                            };
+                            tvm::tir::BufferRegion sourceRegion(sourceBuffer, region);
+
+                            // (6) 진짜 MatchBufferRegion 생성: T.match_buffer(curValsBuffer, sourceRegion)
+                            tvm::tir::MatchBufferRegion matchCurVals(buffer, sourceRegion);
+                     
+                            //print matchCurVals
+                            std::cout << "MatchBufferRegion: " << matchCurVals << std::endl;
+                            PointerInitMap[for_count].push_back(matchCurVals);
+                            // std::cout << matchCurVals << std::endl;
+                            BufferMap[varName] = buffer;
+                            return tvm::tir::Evaluate(0);
+
+
+                                                    
+                        }
+                      } else if (auto *DeclRef = clang::dyn_cast<clang::DeclRefExpr>(VD->getInit()->IgnoreImplicit())) {
+                          // 일반적인 단일 포인터 버퍼 처리
+                          
+                          // VD->getInit()->IgnoreImplicit()->getType().dump();
+
+                          // qualtype in VD->getInit() is PointerType
+                          // clang::QualType pointeeType = DeclRef->getType();
+                          std::vector<tvm::PrimExpr> shape = GetShape(DeclRef->getType());
+                          buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+
+                          tvm::Array<tvm::Range> region{
+                              tvm::Range::FromMinExtent(0, shape[0])
+                          };
+                          tvm::tir::Buffer sourceBuffer = BufferMap[DeclRef->getDecl()->getNameAsString()];
+                          tvm::tir::BufferRegion sourceRegion(sourceBuffer, region);
+                          tvm::tir::MatchBufferRegion matchCurVals(buffer, sourceRegion);
+                          PointerInitMap[for_count].push_back(matchCurVals);
+                          BufferMap[varName] = buffer;
+                          return tvm::tir::Evaluate(0);
+
+                      }
+                  }
+              } else {
+                  // 처리할 수 없는 타입일 경우 기본 반환
+                  llvm::outs() << "Unsupported type for VarDecl: " << varName << "\n";
+                  return tvm::tir::Evaluate(0);
+              }
+
+              // 버퍼를 VarMap에 저장
+              BufferMap[varName] = buffer;
+              
+              std::cout << "buffer->data: " << buffer->data << std::endl;
+              std::cout << "buffer->shape: " << buffer->shape << std::endl;
+              std::cout << "buffer->dtype: " << buffer->dtype << std::endl;
+
+              //buffer memory allocation
+              tvm::tir::Stmt allocate = tvm::tir::Allocate(
+                      buffer->data,  // Buffer의 데이터
+                      buffer->dtype,         // 데이터 타입
+                      buffer->shape,         // 할당된 shape
+                      tvm::tir::const_true(),  // 조건문 (true)
+                      tvm::tir::Evaluate(0)   // 초기화 표현식
+              );
+              alloc_stmts.push_back(allocate);
+              alloc_buffers_array.push_back(buffer);
+              
+              // 초기화 식 처리   
+              tvm::PrimExpr initExpr;
+              if (VD->hasInit()) {
+                  initExpr = std::get<tvm::PrimExpr>(Visit_Stmt(VD->getInit()));
+                  // tvm::tir::Var var = tvm::tir::Var(varName, tvm::DataType::Handle());
+                  if (qualType->isArrayType() || qualType->isVectorType()) {
+                      return tvm::tir::BufferStore(buffer, initExpr, {0});
+                      // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, initExpr, {0})});
+                  } else if (qualType->isPointerType()) {
+                      // return tvm::tir::BufferStore(buffer, initExpr, {0});
+                      return tvm::tir::Evaluate(0);
+                  } else {
+                      return tvm::tir::BufferStore(buffer, initExpr, {0});
+                      // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, initExpr, {0})});
+                  }
+              } else {
+                  //dtype is int
+                  if (dtype.is_int()) {
+                      return tvm::tir::BufferStore(buffer, tvm::IntImm(dtype, 0), {0});
+                      // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, tvm::IntImm(dtype, 0), {0})});
+                  } else if (dtype.is_float()) {
+                      return tvm::tir::BufferStore(buffer, tvm::FloatImm(dtype, 0.0), {0});
+                      // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, tvm::FloatImm(dtype, 0.0), {0})});
+                  } else {
+                      return tvm::tir::BufferStore(buffer, tvm::IntImm(dtype, 0), {0});
+                      // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, tvm::IntImm(dtype, 0), {0})});
+                  }
+                  // return tvm::tir::SeqStmt({allocate, tvm::tir::BufferStore(buffer, tvm::IntImm(dtype, 0), {0})});
+              }
+          }
+        }
+        return ExprOrStmt();
+    }
+
+
+
+
+    tvm::tir::Var Getindexvar(const Stmt *S) {
+      if (const DeclStmt *DS = dyn_cast<const DeclStmt>(S)) {
+        if (const VarDecl *VD = dyn_cast<const VarDecl>(DS->getSingleDecl())) {
+          std::string varName = VD->getNameAsString();
+          // IndexVarMap에 이미 존재하는지 확인합니다.
+          std::string varName_org = varName;
+          int count = 0;
+          // while (IndexVarMap.find(varName) == IndexVarMap.end()) {
+          //   varName = varName + "_" + std::to_string(count);
+          //   count++;
+          // }
+          if (index_name_count[varName].second != 0) {
+              varName = varName + "_" + std::to_string(index_name_count[varName_org].second);
+              index_name_count[varName_org].second = index_name_count[varName_org].second + 1;
+          } else {
+              index_name_count[varName].second = index_name_count[varName].second + 1;
+          }
+          //update varName in IndexVarMap key varName to varName_org
+          if (varName != varName_org) {
+            IndexVarMap[varName_org] = IndexVarMap[varName];
+            IndexVarMap.erase(varName);
+          }
+          current_loop_index = varName_org;
+          return IndexVarMap[varName_org];
+        }
+
+      }
+      else if (const BinaryOperator *BO = dyn_cast<const BinaryOperator>(S)) {
+        if (const DeclRefExpr *DRE = dyn_cast<const DeclRefExpr>(BO->getLHS())) {
+          std::string varName = DRE->getDecl()->getNameAsString();
+          std::string varName_org = varName;
+          int count = 0;
+          if (index_name_count[varName].second != 0) {
+              varName = varName + "_" + std::to_string(index_name_count[varName_org].second);
+              index_name_count[varName_org].second = index_name_count[varName_org].second + 1;
+          } else {
+              index_name_count[varName].second = index_name_count[varName].second + 1;
+          }
+          std::cout << "getindexvar: " << varName << std::endl;
+          std::cout << "index_name_count: " << index_name_count[varName_org].second << std::endl;
+          // while (IndexVarMap.find(varName) == IndexVarMap.end()) {
+          //   varName = varName + "_" + std::to_string(count);
+          //   count++;
+          // }
+          //update varName in IndexVarMap key varName to varName_org
+          if (varName != varName_org) {
+            IndexVarMap[varName_org] = IndexVarMap[varName];
+            IndexVarMap.erase(varName);
+          }
+          current_loop_index = varName_org;
+          return IndexVarMap[varName_org];
+        }
+      }
+    }
+
+    tvm::tir::Var processindexvar(const Stmt *S) {
+      if (const DeclStmt *DS = dyn_cast<const DeclStmt>(S)) {
+          if (const VarDecl *VD = dyn_cast<const VarDecl>(DS->getSingleDecl())) {
+              std::string varName = VD->getNameAsString();
+              // IndexVarMap에 이미 존재하는지 확인합니다.
+              //이미 있으면 이름을 변경합니다.
+              //index_name_count 에 varName이 있는지 확인
+              if (index_name_count.find(varName) == index_name_count.end()) {
+                index_name_count[varName].first = 0;
+                index_name_count[varName].second = 0;
+              }else{
+                index_name_count[varName].first = index_name_count[varName].first + 1;
+                int count = index_name_count[varName].first;
+                varName = varName + "_" + std::to_string(count);
+              }
+              
+              
+              // while (IndexVarMap.find(varName) != IndexVarMap.end()) {
+              
+              
+              
+              // }
+
+
+              auto it = BufferMap.find(varName);
+              if (it != BufferMap.end()) {
+                  BufferMap.erase(it);
+                  // 인덱스 변수를 생성하고 IndexVarMap에 저장합니다.
+                  IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Int(32));
+                  return IndexVarMap[varName];
+              } else {
+
+                IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Int(32));
+                return IndexVarMap[varName];
+              }
+          }
+      }
+      else if (const BinaryOperator *BO = dyn_cast<const BinaryOperator>(S)) {
+          if (const DeclRefExpr *DRE = dyn_cast<const DeclRefExpr>(BO->getLHS())) {
+              std::string varName = DRE->getDecl()->getNameAsString();
+              // IndexVarMap에 이미 존재하는지 확인합니다.
+              auto it = IndexVarMap.find(varName);
+              // int count = 0;
+              // while (IndexVarMap.find(varName) != IndexVarMap.end()) {
+              //     varName = varName + "_" + std::to_string(count);
+              //     count++;
+              // }
+              if (index_name_count.find(varName) == index_name_count.end()) {
+                index_name_count[varName].first = 0;
+                index_name_count[varName].second = 0;
+              }else{
+                index_name_count[varName].first = index_name_count[varName].first + 1;
+                int count = index_name_count[varName].first;
+                varName = varName + "_" + std::to_string(count);
+              }
+            
+              // while (IndexVarMap.find(varName) != IndexVarMap.end()) {
+              std::cout << "varName: " << varName << std::endl;
+   
+              
+              // VarMap에서 버퍼를 가져옵니다.
+              auto var_it = BufferMap.find(varName);
+              if (var_it != BufferMap.end()) {
+                  // 버퍼를 VarMap에서 제거합니다.
+                  
+                  
+                  tvm::tir::Buffer buffer_to_remove = var_it->second;
+                  for (auto it = input_param_buffer_tmp.begin(); it != input_param_buffer_tmp.end(); ) {
+                      if (it->second == buffer_to_remove) {
+                          it = input_param_buffer_tmp.erase(it); // 요소를 제거하고, 다음 iterator를 반환
+                      } else {
+                          ++it; // 다음 요소로 이동
+                      }
+                  }
+                  //erase input_param_tmp using varName
+                  for (auto it = input_param_tmp.begin(); it != input_param_tmp.end(); ) {
+                      if (it->first == varName) {
+                          it = input_param_tmp.erase(it); // 요소를 제거하고, 다음 iterator를 반환
+                      } else {
+                          ++it; // 다음 요소로 이동
+                      }
+                  }
+                  
+                  //find var in input_params_buffer and erase it
+                  BufferMap.erase(var_it);
+                  
+                  //erase input_params
+                  // 인덱스 변수를 생성하고 IndexVarMap에 저장합니다.
+                  
+                  IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Int(32));
+                  // input_param_tmp[varName] = IndexVarMap[varName];
+                  
+                  
+                  return IndexVarMap[varName];
+              } else {
+                  // VarMap에 버퍼가 없을 경우, 새로운 인덱스 변수를 생성합니다.
+                  IndexVarMap[varName] = tvm::tir::Var(varName, tvm::DataType::Int(32));
+                  // input_params.push_back(IndexVarMap[varName]);
+                  // input_param_tmp[varName] = IndexVarMap[varName];
+                  
+                  return IndexVarMap[varName];
+              }
+        }
+      }
+
+    }
+
+    tvm::PrimExpr GetstartVal(const Stmt *S){
+      if (const DeclStmt *DS = dyn_cast<const DeclStmt>(S)) {
+        if (const VarDecl *VD = dyn_cast<const VarDecl>(DS->getSingleDecl())) {
+          
+                  if (VD->hasInit()) {
+                      if (const Expr *initExpr = VD->getInit()) {
+                          return std::get<tvm::PrimExpr>(Visit_Stmt(initExpr));
+
+                          // llvm::SmallString<64> StrVal;
+                          // llvm::raw_svector_ostream OS(StrVal);
+                          // initExpr->printPretty(OS, nullptr, PrintingPolicy(LangOptions()));
+                          // return tvm::IntImm(tvm::DataType::Int(32), std::stoi(OS.str().str()));
+                      }
+                  }
+        }
+      }
+      else if (const BinaryOperator *BO = dyn_cast<const BinaryOperator>(S)) {
+        return std::get<tvm::PrimExpr>(Visit_Stmt(BO->getRHS()));
+
+
+      }
+    }
+
+    
+    tvm::PrimExpr GetendVal(const Stmt *S){
+      if (const BinaryOperator *BO = dyn_cast<const BinaryOperator>(S)) {
+        if (BO->isRelationalOp()) {
+            //get LHS value or variable name
+            BinaryOperator::Opcode opcode;
+            opcode = BO->getOpcode();
+
+            if (auto *ICE = dyn_cast<ImplicitCastExpr>(BO->getLHS())) {
+                std::string lhs;
+                // int rhs;
+                if (DeclRefExpr *DRE = dyn_cast<DeclRefExpr>(ICE->getSubExpr())) {
+                    lhs = DRE->getDecl()->getNameAsString();
+                }
+                //get RHS value or variable
+                ExprOrStmt rhs = Visit_Stmt(BO->getRHS());
+                if (opcode == BO_LT) {
+                  return std::get<tvm::PrimExpr>(rhs);
+                }
+                else if (opcode == BO_LE || opcode == BO_EQ) {
+                    return tvm::tir::Add(std::get<tvm::PrimExpr>(rhs), tvm::IntImm(tvm::DataType::Int(32), 1));
+                }
+                else{
+                    //raise error
+                    llvm::errs() << "Error: Unsupported relational operator\n";
+                }
+                
+            } else if (IntegerLiteral *IL = dyn_cast<IntegerLiteral>(BO->getLHS())) {
+                std::string lhs;
+                int rhs;
+                llvm::APInt intVal = IL->getValue();  // Get the integer value as APInt
+                rhs = intVal.getSExtValue();
+                if (auto *ICE = dyn_cast<ImplicitCastExpr>(BO->getRHS())) {
+                    if (DeclRefExpr *DRE = dyn_cast<DeclRefExpr>(ICE->getSubExpr())) {
+                        lhs = DRE->getDecl()->getNameAsString();
+                    } 
+                }
+                if (opcode == BO_GT) {
+                    return tvm::IntImm(tvm::DataType::Int(32), rhs);
+                    // std::cout << "if (" << lhs << " > " << rhs << ")" << std::endl;
+                }else if (opcode == BO_GE || opcode == BO_EQ){
+                    return tvm::IntImm(tvm::DataType::Int(32), rhs+1);
+                    // std::cout << "if (" << lhs << " >= " << rhs << ")" << std::endl;
+                }
+                else{
+                    //raise error
+                    llvm::errs() << "Error: Unsupported relational operator\n";
+                } 
+            }
+            //get RHS value or variable 
+        }
+      }
+    }
+
+
+    tvm::PrimExpr GetstepVal_Unary(const UnaryOperator *UO) {
+        if (UO->getOpcode() == UO_PostInc || UO->getOpcode() == UO_PreInc) {
+            return tvm::IntImm(tvm::DataType::Int(32), 1);
+        } 
+        else{
+            llvm::errs() << "Error: Unsupported unary operator\n";
+        }
+    }
+
+    tvm::PrimExpr GetstepVal_Binary(const BinaryOperator *BO) {
+        if (BO->getOpcode() == BO_Assign) {
+            const Expr* rhs = BO->getRHS();
+
+            // RHS가 BinaryOperator인지 확인
+            if (const BinaryOperator* rhsBO = dyn_cast<BinaryOperator>(rhs)) {
+                // '+' 연산인지 확인
+                if (rhsBO->getOpcode() == BO_Add) {
+                    // '+'의 각 피연산자를 검사하여 변수 참조와 정수 리터럴을 찾음
+                    const Expr* lhs = rhsBO->getLHS();
+                    const Expr* rhs = rhsBO->getRHS();
+                    if (const IntegerLiteral* il = dyn_cast<IntegerLiteral>(lhs)) {
+                        // 왼쪽 피연산자가 정수 리터럴인 경우
+                        int stepValue = il->getValue().getSExtValue();
+                        return tvm::IntImm(tvm::DataType::Int(32), stepValue);
+                    } else if (const IntegerLiteral* il = dyn_cast<IntegerLiteral>(rhs)) {
+                        // 오른쪽 피연산자가 정수 리터럴인 경우
+                        int stepValue = il->getValue().getSExtValue();
+                        return tvm::IntImm(tvm::DataType::Int(32), stepValue);
+                    }
+                }
+            }
+        }
+    }
+
+    ExprOrStmt VisitForStmt(const ForStmt *FS) {
+        // ForStmt를 TIR For로 변환
+        for_count++;
+        for (auto& [key, op] : ReductionMap) {
+            // 길이 0인 벡터 생성
+            if(for_count >= 2){
+                ReductionInitLoc[key+":"+std::to_string(for_count-1)].back() = 0;
+            }
+            std::vector<int> vec;
+            std::string for_count_str = std::to_string(for_count);
+            ReductionInitLoc[key+":"+for_count_str] = vec;
+        }
+        llvm::errs() << "ForStmt----------------------\n";
+        
+        current_loop_index = "";
+        tvm::tir::Var index_var = Getindexvar(FS->getInit());
+        //find key in IndexVarMap
+        
+       
+        std::cout << "Index variable: " << index_var << std::endl;
+        NestedForloopIndex.push_back(index_var->name_hint);
+
+        tvm::PrimExpr start = GetstartVal(FS->getInit());
+
+
+        std::cout << "Start expression: " << start << std::endl;
+        // 조건문 (보통 BinaryOperator)
+        tvm::PrimExpr end = GetendVal(FS->getCond());
+        std::cout << "End expression: " << end << std::endl;
+    
+        // if start is not 0, extend = end - start
+        // if (start.as<tvm::IntImmNode>()->value != 0) {
+            // end = tvm::tir::Sub(end, start);
+        // }
+        bool end_is_num = true;
+        if (end.as<tvm::tir::AddNode>() || end.as<tvm::tir::SubNode>() || end.as<tvm::tir::MulNode>() || end.as<tvm::tir::DivNode>()) {
+            end_is_num = false;
+        }
+  
+
+        bool is_start_zero = true;
+        
+        tvm::tir::Var index_var_offset;
+
+        if (auto* start_int = start.as<tvm::IntImmNode>()) {
+            if (start_int->value != 0) {
+                end = tvm::tir::Sub(end, start);
+                is_start_zero = false;
+                //make new var
+                index_var_offset = tvm::tir::Var(index_var->name_hint + "_offset", tvm::DataType::Int(32));
+                IndexVarMap[current_loop_index] = index_var_offset;
+            }
+        }
+        else{
+            end = tvm::tir::Sub(end, start);
+            is_start_zero = false;
+            //make new var
+            index_var_offset = tvm::tir::Var(index_var->name_hint + "_offset", tvm::DataType::Int(32));
+            IndexVarMap[current_loop_index] = index_var_offset;
+        }
+        tvm::tir::Var index_var_bound;
+        // if (!(is_start_zero&&end_is_num)){
+        if (!end_is_num) {
+          // index_var = index_var - start
+          index_var_bound = tvm::tir::Var(index_var->name_hint + "_bound", tvm::DataType::Int(32));
+        }
+        // 증감문 (UnaryOperator 또는 BinaryOperator)
+        tvm::PrimExpr step;
+        if (const UnaryOperator* update = dyn_cast<UnaryOperator>(FS->getInc())) {
+            step = GetstepVal_Unary(update);
+        } else if (const BinaryOperator* update = dyn_cast<BinaryOperator>(FS->getInc())) {
+            step = GetstepVal_Binary(update);
+        }
+        std::cout << "Step expression: " << step << std::endl;
+        if (const auto* step_int = step.as<tvm::IntImmNode>()) {
+          if (step_int->value != 1) {
+              llvm::errs() << "Error: Unsupported step value: " << step_int->value << "\n";
+              std::abort();  // 혹은 assert(false);, LOG(FATAL) 등
+          }
+        } 
+        else {
+            llvm::errs() << "Error: Step is not a constant integer: " <<  "\n";
+            std::abort();
+        }
+      
+        tvm::tir::Stmt bodyStmt;
+        if (const CompoundStmt* body = dyn_cast<CompoundStmt>(FS->getBody())) {
+            bodyStmt = VisitCompoundStmt(dyn_cast<clang::CompoundStmt>(FS->getBody()), true);
+        }
+        else{
+            for (auto& [key, vec] : ReductionInitLoc) {
+                //check if key have for_count after ":"
+                if (key.find(":") != std::string::npos) {
+                    // ":" 이후의 문자열 추출
+                    std::string key_for_count = key.substr(key.find(":") + 1);
+                    // 추출한 문자열이 for_count와 같은지 확인
+                    if (key_for_count == std::to_string(for_count)) {
+                        vec.push_back(-1);  // vector에 0 추가
+                    }
+                }
+            }
+            bodyStmt = std::get<tvm::tir::Stmt>(Visit_Stmt(FS->getBody()));
+            std::map<std::string, int> index_for_init;
+            for (auto& [var_key, op] : ReductionMap) {
+              std::string loc_key = var_key + ":" + std::to_string(for_count);
+              std::string loc_key_next = var_key + ":" + std::to_string(for_count + 1);
+              // ReductionInitLoc에 loc_key가 있는지 확인
+              if (ReductionInitLoc.find(loc_key) == ReductionInitLoc.end()) {
+                  std::cerr << "ReductionInitLoc에 " << loc_key << "가 존재하지 않습니다." << std::endl;
+                  continue;
+              }
+
+              std::vector<int> vec = ReductionInitLoc[loc_key];
+              //print vec
+              std::cout << "loc_key " <<  loc_key <<std::endl;
+              for (int i = 0; i < vec.size(); i++) {
+
+                  std::cout << vec[i] << " ";
+              }
+              std::cout << std::endl;
+              
+              auto it_2 = std::find(vec.begin(), vec.end(), 2); // 2 찾기
+              auto it_3 = std::find(vec.begin(), vec.end(), 3); // 3 찾기
+
+              // 1. it에 3가 있으면, loc_key_prev의 마지막 요소를 2으로 바꿈
+              if (it_3 != vec.end()) {
+                  if (for_count >= 2) { // for_count가 2 이상일 때만
+                      std::string loc_key_prev = var_key + ":" + std::to_string(for_count - 1);
+                      
+                      // 이전 loc_key가 ReductionInitLoc에 있는지 확인
+                      auto prev_it = ReductionInitLoc.find(loc_key_prev);
+                      if (prev_it != ReductionInitLoc.end()) {
+                          std::vector<int>& prev_vec = prev_it->second;
+                          if (!prev_vec.empty()) {
+                              prev_vec.back() = 2;
+                              std::cout << "loc_key_prev (" << loc_key_prev << ")의 마지막 요소를 2으로 변경했습니다." << std::endl;
+                          } else {
+                              std::cout << "loc_key_prev (" << loc_key_prev << ")의 벡터가 비어 있습니다." << std::endl;
+                          }
+                      } else {
+                          std::cout << "이전 loc_key(" << loc_key_prev << ")가 ReductionInitLoc에 존재하지 않습니다." << std::endl;
+                      }
+                  } else {
+                      std::cout << "for_count가 2 미만이므로 loc_key_prev를 수정하지 않습니다." << std::endl;
+                  }
+              }
+
+              if (it_2 != vec.end()) {
+                    // 2이 있으면, 2 이전에서 가장 가까운 1의 위치를 찾음
+                    // 1. it_2 위치를 찾음
+                    size_t index_2 = std::distance(vec.begin(), it_2);
+                    
+                    // 2. it_2 이전 부분에서 1을 찾음
+                    bool found = false;
+                    size_t closest_1_index = 0;
+                    for (size_t i = index_2; i > 0; --i) { // index_3부터 0까지 역순으로 탐색
+                        if (vec[i - 1] == 1) {
+                            closest_1_index = i - 1;
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if (found) {
+                        index_for_init[var_key] = closest_1_index;
+                        // index_for_init.push_back(closest_1_index);
+                        std::cout << "2 이전에서 가장 가까운 1의 위치: " << closest_1_index << std::endl;
+                    }else {
+                        // 2이 있는데 1이 없는 경우
+                        if (for_count >= 2) { // 4. for_count가 2 이상일 때만
+                            std::string loc_key_prev = var_key + ":" + std::to_string(for_count - 1);
+                            
+                            // 이전 loc_key가 ReductionInitLoc에 있는지 확인
+                            auto prev_it = ReductionInitLoc.find(loc_key_prev);
+                            if (prev_it != ReductionInitLoc.end()) {
+                                std::vector<int>& prev_vec = prev_it->second;
+                                if (!prev_vec.empty()) {
+                                    prev_vec.back() = 2;
+                                    std::cout << "loc_key_prev (" << loc_key_prev << ")의 마지막 요소를 2으로 변경했습니다." << std::endl;
+                                } else {
+                                    std::cout << "loc_key_prev (" << loc_key_prev << ")의 벡터가 비어 있습니다." << std::endl;
+                                }
+                            } else {
+                                std::cout << "이전 loc_key(" << loc_key_prev << ")가 ReductionInitLoc에 존재하지 않습니다." << std::endl;
+                            }
+                        } else {
+                            std::cout << "for_count가 2 미만이므로 loc_key_prev를 수정하지 않습니다." << std::endl;
+                        }
+                    }
+                }
+
+          }
+        
+        }
+
+        // if(!is_start_zero){
+        //     // index_var = index_var - start
+        //     auto index_update = tvm::tir::LetStmt(index_var_offset, tvm::tir::Add(index_var, start), bodyStmt);
+        //     start = tvm::IntImm(tvm::DataType::Int(32), 0);
+        //     bodyStmt = index_update;
+        // }
+
+        //indexvarmap delelte index_var
+        IndexVarMap.erase(index_var->name_hint);
+
+        // reduction init이 아닌 경우를 위해 작성됨
+        std::unordered_set<int> one_indices;
+
+        // 모든 키를 돌면서 `1`이 있는 index를 저장
+        for (const auto& [key, arr] : ReductionInitLoc) {
+            for (size_t i = 0; i < arr.size(); ++i) {
+                if (arr[i] == 1) {
+                    one_indices.insert(i);
+                }
+            }
+        }
+        for (auto& [key, op] : ReductionMap) {
+            // Key를 기반으로 ReductionInitLoc 값을 가져옴
+            std::string composed_key = key + ":" + std::to_string(for_count);
+            if (ReductionInitLoc.find(composed_key) == ReductionInitLoc.end()) {
+                continue; // 키가 없으면 다음 루프로 진행
+            }
+
+            std::vector<int>& arr = ReductionInitLoc[composed_key];
+
+            // Step 1: 1이 있는지 검사
+            auto it = std::find(arr.begin(), arr.end(), 1);
+            if (it == arr.end()) {
+                // 1이 없으면 종료
+                continue;
+            }
+
+            // Step 2: 총 길이가 1인지 검사
+            if (arr.size() == 1) {
+                // 길이가 1이면 1을 -1로 수정
+                arr[0] = -1;
+                continue;
+            }
+
+            // Step 3: 1이 마지막에 있는지 검사
+            if (*(arr.rbegin()) == 1) {
+                // 마지막에 있는 경우 -1로 수정
+                *(arr.rbegin()) = -1;
+                continue;
+            }
+
+            // Step 4 & 5: 1 이후에 2 또는 3이 있는지 검사
+            for (size_t i = 0; i < arr.size(); ++i) {
+                if (arr[i] == 1) { // 현재 값이 1인 경우
+                    size_t next_idx = i + 1;
+
+                    // 다음 값이 2나 3이 나올 때까지 확인
+                    while (next_idx < arr.size() && one_indices.count(next_idx)) {
+                        next_idx++; // 다음 인덱스로 이동
+                    }
+
+                    // 2나 3을 찾지 못하면 1을 -1로 변경
+                    if (next_idx >= arr.size() || (arr[next_idx] != 2 && arr[next_idx] != 3)) {
+                        arr[i] = -1;
+                    }
+                }
+            }
+        }
+
+
+        bool body_is_only_for = false;
+         for (auto& [key, op] : ReductionMap) {
+            //  ReductionInitLoc[key+":"+std::to_string(for_count)] -1, 3 이 있는지 확인
+            // ReductionInitLoc[key+":"+std::to_string(for_count)];
+            
+            std::vector<int> arr = ReductionInitLoc[key+":"+std::to_string(for_count)];
+
+            for (int v : arr) {
+                if (v == -1 || v == 3) {
+                    body_is_only_for = false;
+                }
+            }
+
+            // 2) 벡터 전체 길이
+            int total = static_cast<int>(arr.size());
+
+            // 3) 0,1,2 각각의 개수
+            int cnt0 = 0, cnt1 = 0, cnt2 = 0;
+            for (int v : arr) {
+                if (v == 0) cnt0++;
+                else if (v == 1) cnt1++;
+                else if (v == 2) cnt2++;
+                // 나머지 숫자들(4,5 등)은 질문에 언급이 없으므로 일단 무시
+                // 필요시 "다른 값 있으면 false" 처리 가능
+            }
+
+            // 4) "0이 하나만 있으면 => true"
+            if (cnt0 == 1 && total == 1) {
+                body_is_only_for = true;
+            }
+
+            // 5) "2가 하나만 있으면 => true"
+            if (cnt2 == 1 && total == 1) {
+                body_is_only_for = true;
+            }
+
+            // 6) "0,2"가 같이 있으면 => false
+            if (cnt0 > 0 && cnt2 > 0) {
+                body_is_only_for = false;
+            }
+
+            // 7) "0,1" 또는 "1,2"가 함께 있으면, total이 2 이상이면 => false
+            //    (둘 다 발견되면 true)
+            if ((cnt0 == 1 && cnt1 == 1) || (cnt1 == 1 && cnt2 == 1)) {
+                body_is_only_for = true;
+                break;
+            }
+
+          
+        }
+
+        std::cout << "body_is_only_for: " << body_is_only_for << std::endl;
+        if (body_is_only_for) {
+          std::vector<const tvm::tir::ForNode*> for_inner_list;
+          // 추가 코드: SeqStmt 처리
+          const auto* for_node = bodyStmt.as<tvm::tir::ForNode>();
+          tvm::tir::LetStmt let_stmt_origin;
+          // 추가 코드: LetStmt가 ForNode를 감싸는 경우 처리
+          if (!for_node) {
+              if (const auto* let_stmt = bodyStmt.as<tvm::tir::LetStmtNode>()) {
+                  // LetStmt 내부의 body에서 ForNode 탐색
+                  for_node = let_stmt->body.as<tvm::tir::ForNode>();
+                  if (for_node) {
+                      for_inner_list.push_back(for_node);
+
+                      // 기존 코드: ForNode 내부 탐색
+                      while (for_node) {
+                          auto body = for_node->body;
+                          for_node = body.as<tvm::tir::ForNode>();
+                          if (for_node) {
+                              for_inner_list.push_back(for_node);
+                          }
+                      }
+                  }
+                  let_stmt_origin = tvm::tir::LetStmt(let_stmt->var, let_stmt->value, tvm::tir::Evaluate(0));
+              }
+          }
+
+
+          while (for_node) {
+            for_inner_list.push_back(for_node);
+            auto body = for_node->body;
+            for_node = body.as<tvm::tir::ForNode>();
+          }
+   
+
+          if (!for_inner_list.empty()) {
+            // 가장 이너 루프 가져오기
+            const auto* innermost_for = for_inner_list.back();
+
+            // (1-A) innermost_for->body가 BlockRealizeNode인지 확인
+            auto br_inner = innermost_for->body.as<tvm::tir::BlockRealizeNode>();
+            if (br_inner) {
+              // (1-B) BlockRealizeNode 내부 block이 BlockNode인지 확인
+              auto blk_inner = br_inner->block.as<tvm::tir::BlockNode>();
+              if (blk_inner) {
+                // (1-C) blk_inner->body가 또 ForNode인지 확인
+                auto nested_for = blk_inner->body.as<tvm::tir::ForNode>();
+                
+                // IterVars 및 Block 생성
+                auto merged_block_node = tvm::runtime::make_object<tvm::tir::BlockNode>();
+                merged_block_node->reads = {};
+
+                if(!blk_inner->name_hint.empty()){
+                    merged_block_node->name_hint = blk_inner->name_hint;
+                }
+                else{
+                    merged_block_node->name_hint = "block" + std::to_string(for_count);
+                }
+
+
+                // IterVars 생성
+                std::vector<tvm::tir::IterVar> iter_vars;
+
+                // 아우터 루프 (index_var 사용)
+                  // if(!is_start_zero){
+                  //   if (!end_is_num){
+                  //     ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, index_var_bound));
+                  //   }
+                  //   else{
+                  //     ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, end));
+                  //   }
+                  // }
+
+                if (!end_is_num){
+                      ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, index_var_bound));
+                }
+                else if(!is_start_zero){
+                    ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, end));
+                }
+                else{
+                   ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(start, end - start));
+                }
+              
+
+                // Body 설정
+                tvm::tir::Stmt inner_stmt = blk_inner->body;
+                tvm::PrimExpr start_org = start;
+                if(!is_start_zero){
+                    // index_var = index_var - start
+                    auto index_update = tvm::tir::LetStmt(index_var_offset, tvm::tir::Add(index_var, start), inner_stmt);
+                    start = tvm::IntImm(tvm::DataType::Int(32), 0);
+                    inner_stmt = index_update;
+                }
+
+                merged_block_node->body = inner_stmt;
+                // connect match_buffers blk->match_buffers and merged_block_node and PointerInitMap[for_count]
+                // auto combined_match_buffers = tvm::tir::MatchBufferRegion::Merge(blk_inner->match_buffers, PointerInitMap[for_count]);
+                for (auto& match_buffer : blk_inner->match_buffers) {
+                  merged_block_node->match_buffers.push_back(match_buffer);
+                }
+                for (auto& match_buffer : PointerInitMap[for_count]) {
+                  merged_block_node->match_buffers.push_back(match_buffer);
+                }
+
+
+                // BlockRealizeNode 생성
+                auto merged_br_node = tvm::runtime::make_object<tvm::tir::BlockRealizeNode>();
+                merged_br_node->predicate = tvm::tir::const_true();
+                merged_br_node->block = tvm::tir::Block(merged_block_node);
+
+                tvm::tir::Stmt merged_block_realize = tvm::tir::BlockRealize(merged_br_node);
+
+                // 루프 감싸기
+                bool has_offset_extents = false;
+                tvm::tir::Stmt nested_stmt = merged_block_realize;
+                for (auto it = for_inner_list.rbegin(); it != for_inner_list.rend(); ++it) {
+                  std::cout << "make nested for loop" << std::endl;
+                  std::cout << "loop_var: " << (*it)->loop_var << std::endl;
+                  auto inner_for_node = tvm::runtime::make_object<tvm::tir::ForNode>();
+                  inner_for_node->loop_var = (*it)->loop_var;
+                  inner_for_node->min = (*it)->min;
+                  inner_for_node->extent = (*it)->extent;
+                  inner_for_node->kind = tvm::tir::ForKind::kSerial;
+                  inner_for_node->body = nested_stmt;
+                  nested_stmt = tvm::tir::For(inner_for_node);
+                  if (!is_start_zero && tvm::StructuralEqual()((*it)->extent, index_var_offset))
+                  { 
+                    has_offset_extents = true;
+                  }
+                }
+                if (has_offset_extents)
+                {   auto let_stmt_node = tvm::runtime::make_object<tvm::tir::LetStmtNode>();
+                    let_stmt_node->var = index_var_offset;
+                    auto new_extent = tvm::tir::Add(index_var, start_org);
+                    let_stmt_node->value = new_extent;
+                    let_stmt_node->body = nested_stmt;
+                    nested_stmt = tvm::tir::LetStmt(let_stmt_node);
+                }                
+
+
+                if (let_stmt_origin.defined()) {
+                    auto let_stmt_node = tvm::runtime::make_object<tvm::tir::LetStmtNode>();
+                    let_stmt_node->var = let_stmt_origin->var;
+                    let_stmt_node->value = let_stmt_origin->value;
+                    let_stmt_node->body = nested_stmt;
+                    nested_stmt = tvm::tir::LetStmt(let_stmt_node);
+                }
+
+             
+
+                // 아우터 루프 추가
+                auto outer_for_node = tvm::runtime::make_object<tvm::tir::ForNode>();
+                outer_for_node->loop_var = index_var;
+                outer_for_node->min = start;
+                outer_for_node->extent = end;
+                outer_for_node->kind = tvm::tir::ForKind::kSerial;
+                outer_for_node->body = nested_stmt;
+
+                for_count--;
+                is_reduction_loop = "";
+                std::cout << "make nested for loop" << std::endl;
+                NestedForloopIndex.pop_back();
+                return tvm::tir::For(outer_for_node);
+              
+              }
+            }
+          }
+        }
+
+        for (const auto &loopindex : NestedForloopIndex) {
+        // loopindex에서 '_'를 찾아 prefix를 분리
+        size_t underscorePos = loopindex.find('_');
+        if (underscorePos != std::string::npos) {
+            std::string prefix = loopindex.substr(0, underscorePos);
+            std::cout << "[DEBUG] Prefix: " << prefix << std::endl;
+
+            // 새로운 stringstream을 생성하여 is_reduction_loop를 토큰화
+            std::stringstream ss(is_reduction_loop);
+            std::string token_;
+            while (std::getline(ss, token_, '|')) {
+                // ReductionAxisMap에서 token_ 키가 존재하는지 확인
+                if (ReductionAxisMap.find(token_) == ReductionAxisMap.end()) {
+                    std::cout << "[DEBUG] Token not found in ReductionAxisMap: " << token_ << std::endl;
+                    continue; // 키가 없으면 건너뜀
+                }
+
+                // 첫 번째 벡터에서 교체
+                for (std::string &str : ReductionAxisMap[token_].first) {
+                    if (str == prefix) {
+                        std::cout << "[DEBUG] Replacing in first vector: " 
+                                  << str << " -> " << loopindex 
+                                  << " (Token: " << token_ << ")" << std::endl;
+                        str = loopindex;
+                        break;
+                    }
+                }
+
+                // 두 번째 벡터에서 교체
+                for (std::string &str : ReductionAxisMap[token_].second) {
+                    if (str == prefix ) {
+                        std::cout << "[DEBUG] Replacing in second vector: " 
+                                  << str << " -> " << loopindex 
+                                  << " (Token: " << token_ << ")" << std::endl;
+                        str = loopindex;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+        //print ReductionAxisMap
+        std::cout << "ReductionAxisMap" << std::endl;
+        for (auto& [key, value] : ReductionAxisMap) {
+            std::cout << key << " : ";
+            for (std::string &str : value.first) {
+                std::cout << str << " ";
+            }
+            std::cout << " | ";
+            for (std::string &str : value.second) {
+                std::cout << str << " ";
+            }
+            std::cout << std::endl;
+        }
+
+       
+        if (!end_is_num){
+              ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, index_var_bound));
+        }
+        else if(!is_start_zero){
+            ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, end));
+        }
+        else{
+            ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(start, end - start));
+        }
+        // if (!(is_start_zero&&end_is_num)){
+        //      ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(0, index_var_bound));
+        // }
+        // else{
+        //     ReductionMetaData[index_var->name_hint] = std::make_pair(index_var, tvm::Range::FromMinExtent(start, end - start));
+        // }
+
+        std::vector<tvm::tir::Stmt> stmts_for_blocksplit;
+        std::vector<std::string> is_reduce_stmts_for_blocksplit;
+        //canonicalize1 stmts_for_blocksplit 을 위해서
+        {
+            if (auto* seq_stmt = bodyStmt.as<tvm::tir::SeqStmtNode>()) {
+                for (auto stmt : seq_stmt->seq) {
+                    if (!is_start_zero) {
+                        // 새로운 index_var_offset 정의
+                        // stmt가 For 노드인지 확인
+                        // tvm::PrimExpr updated_extent = op->extent;
+                        // LOG(INFO) << "Updated extent: " << updated_extent;
+                        //  if (for_stmt->extent.same_as(index_var_offset)) {
+                        //       LOG(INFO) << "Updating extent from index_var_offset to index_var + start";
+                        //       updated_extent = tvm::tir::Add(index_var, start);
+                        //   }
+
+                        if (const auto* for_stmt = stmt.as<tvm::tir::ForNode>()) {
+                            // For 노드 내부 body에 LetStmt 삽입
+                            auto index_update = tvm::tir::LetStmt(index_var_offset, tvm::tir::Add(index_var, start), for_stmt->body);
+                            stmt = tvm::tir::For(
+                                for_stmt->loop_var,
+                                for_stmt->min,
+                                for_stmt->extent,
+                                for_stmt->kind,
+                                index_update,
+                                for_stmt->thread_binding,
+                                for_stmt->annotations
+                            );
+                            // offset이 존재하는 경우, extent를 표시하기 위함
+                            if (tvm::StructuralEqual()(for_stmt->extent, index_var_offset)) {
+                                auto let_stmt_node = tvm::runtime::make_object<tvm::tir::LetStmtNode>();
+                                let_stmt_node->var = index_var_offset;
+                                auto new_extent = tvm::tir::Add(index_var, start);
+                                let_stmt_node->value = new_extent;
+                                let_stmt_node->body = stmt;
+                                stmt = tvm::tir::LetStmt(let_stmt_node);
+                            }
+                        } else {
+                            // For 노드가 아니면 기존 방식으로 LetStmt 삽입
+                            stmt = tvm::tir::LetStmt(index_var_offset, tvm::tir::Add(index_var, start), stmt);
+                            // std::cout << "stmt is not ForNode" << std::endl;
+                        }
+
+                    }
+                    stmts_for_blocksplit.push_back(stmt);
+                    is_reduce_stmts_for_blocksplit.push_back("");
+                }
+            }
+            else{
+                if(!is_start_zero){
+                        // index_var = index_var - start
+                        auto index_update = tvm::tir::LetStmt(index_var_offset, tvm::tir::Add(index_var, start), bodyStmt);
+                        bodyStmt = index_update;
+                    }
+                stmts_for_blocksplit.push_back(bodyStmt);
+                is_reduce_stmts_for_blocksplit.push_back("");
+            }
+
+            if (!is_start_zero){
+                      start = tvm::IntImm(tvm::DataType::Int(32), 0);
+            }
+
+            std::stringstream ss_(is_reduction_loop);
+            std::string token;
+            size_t offset = 0; // original_vector가 줄어드는 만큼의 오프셋
+            while (std::getline(ss_, token, '|')) 
+            { 
+
+                // 1. token에서 '@' 확인 및 파싱
+                size_t at_pos = token.find('@');
+                std::string token_part = token;
+
+                if (at_pos != std::string::npos) {
+                    token_part = token.substr(0, at_pos); // '@' 앞부분의 문자열 추출
+                }
+
+                if (ReductionInitLoc.find(token + ":" + std::to_string(for_count)) != ReductionInitLoc.end()) {
+                    std::vector<int> original_vector = ReductionInitLoc[token + ":" + std::to_string(for_count)];
+
+                    // 2. 값이 3인 위치 찾기
+                    for (size_t i = 0; i < original_vector.size(); ++i) {
+                        size_t adjusted_index = i - offset; // original_vector 크기 조정 반영
+
+                        if (original_vector[i] == 3) {
+                            // is_reduce_stmts_for_blocksplit[i-1] 접근
+                            if (adjusted_index > 0 && !is_reduce_stmts_for_blocksplit[adjusted_index - 1].empty()) {
+                                std::string prev_stmt = is_reduce_stmts_for_blocksplit[adjusted_index - 1];
+                                size_t pipe_pos = prev_stmt.find('|');
+                                std::string prev_stmt_part = prev_stmt;
+
+                                if (pipe_pos != std::string::npos) {
+                                    prev_stmt_part = prev_stmt.substr(0, pipe_pos); // '|' 앞부분 추출
+                                    size_t at_pos = prev_stmt_part.find('@');
+                                    if (at_pos != std::string::npos) {
+                                        prev_stmt_part = prev_stmt_part.substr(0, at_pos); // '@' 앞부분 추출
+                                    }
+                                    
+                                }else{
+                                    size_t at_pos = prev_stmt_part.find('@');
+                                    if (at_pos != std::string::npos) {
+                                        prev_stmt_part = prev_stmt_part.substr(0, at_pos); // '@' 앞부분 추출
+                                    }
+                                }
+                                //
+
+                                // 파싱한 두 문자열 비교
+                                if (token_part == prev_stmt_part) {
+                                    // 3. 같을 경우 처리
+                                    
+                                    // 3-1. is_reduce_stmts_for_blocksplit[i-1] 업데이트
+                                    is_reduce_stmts_for_blocksplit[adjusted_index - 1] = prev_stmt + "|" + token;
+
+                                    // 3-2. stmts_for_blocksplit[i]와 stmts_for_blocksplit[i-1]을 묶음
+                                    tvm::tir::SeqStmt seq_stmt = tvm::tir::SeqStmt({stmts_for_blocksplit[adjusted_index - 1], stmts_for_blocksplit[adjusted_index]});
+                                    stmts_for_blocksplit[adjusted_index - 1] = seq_stmt;
+
+                                    // 3-3. is_reduce_stmts_for_blocksplit[i] 삭제
+                                    is_reduce_stmts_for_blocksplit.erase(is_reduce_stmts_for_blocksplit.begin() + adjusted_index);
+                                    stmts_for_blocksplit.erase(stmts_for_blocksplit.begin() + adjusted_index);
+
+                                    // 3-4. original_vector 크기 변화 반영
+                                    offset++;
+
+                                    // 루프 조기 종료
+                                    break;
+                                }else{
+                                    is_reduce_stmts_for_blocksplit[adjusted_index] = token;
+                                    break;
+                                }
+                            }else{
+                                is_reduce_stmts_for_blocksplit[adjusted_index] = token;
+                                break;
+                            }
+
+                        }
+                    }
+                }
+            }
+        }
+
+        
+
+        if (!is_reduction_loop.empty()) {
+            //iterate stmts_for_blocksplit
+            std::vector<tvm::tir::Stmt> blockrealize_stmts;
+            std::vector<tvm::tir::Stmt> accumulated_stmts;
+            for (size_t i = 0; i < stmts_for_blocksplit.size(); ++i) {
+                accumulated_stmts.push_back(stmts_for_blocksplit[i]);
+                // bool has_for_loop = false;
+                // if (auto* seq_stmt = stmts_for_blocksplit[i].as<tvm::tir::SeqStmtNode>()) {
+                //     for (auto stmt : seq_stmt->seq) {
+                //         if (stmt.as<tvm::tir::ForNode>()) {
+                //             has_for_loop = true;
+                //             break;
+                //         }
+                //     }
+                // } else if (stmts_for_blocksplit[i].as<tvm::tir::ForNode>()) {
+                //     has_for_loop = true;
+                // }
+                if (!is_reduce_stmts_for_blocksplit[i].empty()) {
+                    tvm::tir::Stmt seq_body;
+                    if (accumulated_stmts.size() == 1) {
+                        seq_body = accumulated_stmts[0];
+                    } else {
+                        seq_body = tvm::tir::SeqStmt(accumulated_stmts);
+                    }
+                    auto block_node = tvm::runtime::make_object<tvm::tir::BlockNode>();
+                    block_node->name_hint = "reduction_block: " + is_reduce_stmts_for_blocksplit[i];
+                    block_node->body      = seq_body;
+                    for (auto match_buffer : PointerInitMap[for_count]) {
+                        block_node->match_buffers.push_back(match_buffer);
+                    }
+                    tvm::tir::Block block(block_node);
+                    auto block_realize_node = tvm::runtime::make_object<tvm::tir::BlockRealizeNode>();
+                    block_realize_node->iter_values = { index_var };
+                    block_realize_node->predicate = tvm::tir::const_true();
+                    block_realize_node->block = block;
+                    tvm::tir::Stmt block_realize = tvm::tir::BlockRealize(block_realize_node);
+                    blockrealize_stmts.push_back(block_realize);
+                    accumulated_stmts.clear();
+                }
+                // else{
+                //     blockrealize_stmts.push_back(stmts_for_blocksplit[i]);
+                // }
+            }
+            if (!accumulated_stmts.empty()) {
+                  tvm::tir::Stmt seq_body;
+                    if (accumulated_stmts.size() == 1) {
+                        seq_body = accumulated_stmts[0];
+                    } else {
+                        seq_body = tvm::tir::SeqStmt(accumulated_stmts);
+                    }
+                blockrealize_stmts.push_back(seq_body);
+            }
+            //blockrealize_stmts를 seqstmt로 변환 사이즈1이면 그냥 stmt로 변환
+            tvm::tir::Stmt blocksplitbodyStmt;
+            if (blockrealize_stmts.size() == 1) {
+                blocksplitbodyStmt = blockrealize_stmts[0];
+            } else {
+                blocksplitbodyStmt = tvm::tir::SeqStmt(blockrealize_stmts);
+            }
+
+            for_count--;
+            is_reduction_loop = "";
+            NestedForloopIndex.pop_back();
+            
+
+            if (!end_is_num){
+                // index_var = index_var - start
+                // tvm::tir::Var index_var_bound = tvm::tir::Var(index_var->name_hint + "_bound", tvm::DataType::Int(32));
+                return tvm::tir::LetStmt(index_var_bound, end, tvm::tir::For(index_var, start, index_var_bound, tvm::tir::ForKind::kSerial, blocksplitbodyStmt));
+
+            }
+
+            return tvm::tir::For(index_var, start, end, tvm::tir::ForKind::kSerial, blocksplitbodyStmt);
+
+        }
+        else {
+            //canonicalize2
+            // stmts_for_blocksplit size와 같은 std::vector
+
+            int vec_size ;
+            for (const auto& [key, op] : ReductionMap) {
+                const std::vector<int>& arr = ReductionInitLoc[key + ":" + std::to_string(for_count)];
+                vec_size = static_cast<int>(arr.size());
+                break;
+            }
+            
+            std::cout << "vec_size: " << vec_size << std::endl;
+            // Step 2: Visit all keys and accumulate conditions for each position
+            std::vector<bool> has_one(vec_size, false);  // Tracks if any position has 1
+            std::vector<bool> has_two(vec_size, false);  // Tracks if any position has 2
+            std::vector<bool> all_minus_one(vec_size, true); // Tracks if all positions are -1
+            std::vector<bool> all_zero(vec_size, true); // Tracks if all positions are 0
+
+            for (const auto& [key, op] : ReductionMap) {
+                const std::vector<int>& arr = ReductionInitLoc[key + ":" + std::to_string(for_count)];
+                std::cout << "key: " << key << std::endl;
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    std::cout << "arr[" << i << "]: " << arr[i];
+                    int v = arr[i];
+
+                    // Check for invalid value '3'
+                    if (v == 3) {
+                        llvm::errs() << "Error: Reduction variable should be processed in is_reduction_loop case\n";
+                        std::exit(EXIT_FAILURE);
+                    }
+
+                    // Update condition trackers
+                    if (v == 1) {
+                        has_one[i] = true;
+                    }
+                    if (v == 2) {
+                        has_two[i] = true;
+                    }
+                    if (v != -1) {
+                        all_minus_one[i] = false;
+                    }
+                    if (v != 0) {
+                        all_zero[i] = false;
+                    }
+                }
+                std::cout << std::endl;
+            }
+
+            // Step 3: Finalize blocksplit_vector based on accumulated conditions
+            std::vector<int> blocksplit_vector(stmts_for_blocksplit.size(), 0);
+            int count_access = 0;
+            for (size_t i = 0; i < vec_size; i++) {
+                if (has_one[i]) {
+                    continue; // If any position has 1, skip it
+                }else if (has_two[i]) {
+                    blocksplit_vector[count_access] = 2; // If any position has 2, set it to 2
+                } else if (all_minus_one[i]) {
+                    blocksplit_vector[count_access] = -1; // If all positions are -1, set it to -1
+                } else if (all_zero[i]) {
+                    blocksplit_vector[count_access] = 0; // If all positions are 0, set it to 0
+                }
+                count_access++;
+            }
+            //print blocksplit_vector
+
+            std::vector<tvm::tir::Stmt> blockrealize_stmts;
+           
+            bool has_view = PointerInitMap[for_count].size() > 0;
+
+            if (has_view) {
+              auto block_node = tvm::runtime::make_object<tvm::tir::BlockNode>();
+              block_node->name_hint = "block" + std::to_string(block_name_count);
+              block_name_count++;
+              //stmts_for_blocksplit 전부 다 body로
+              block_node->body      = tvm::tir::SeqStmt(stmts_for_blocksplit);
+              for (auto match_buffer : PointerInitMap[for_count]) {
+                  block_node->match_buffers.push_back(match_buffer);
+              }
+            
+              tvm::tir::Block block(block_node);
+              auto block_realize_node = tvm::runtime::make_object<tvm::tir::BlockRealizeNode>();
+              // 2-1) iter_values: 실제 이 Block이 실행될 때
+              //      For 루프 변수(i) 값을 넘겨주어야 함
+              if(!is_start_zero){
+                block_realize_node->iter_values = { index_var_offset };
+              }
+              else{
+                block_realize_node->iter_values = { index_var };
+              }
+              // 2-2) predicate: 어떤 조건에서 실행되는가?
+              //      단순 무조건 True인 경우는 tir::const_true() 사용
+              block_realize_node->predicate = tvm::tir::const_true();
+              // 2-3) block 연결
+              block_realize_node->block = block;
+              // BlockRealize 객체
+              tvm::tir::Stmt block_realize = tvm::tir::BlockRealize(block_realize_node);
+              blockrealize_stmts.push_back(block_realize);
+            }
+
+            else{
+              for (int i = 0; i < blocksplit_vector.size(); i++) {
+                  std::cout << blocksplit_vector[i] << " ";
+                  if (blocksplit_vector[i] == 1) {
+                      //pass this iter
+                      continue;
+                  }
+                  else if (blocksplit_vector[i] == 2) {
+                      //blocksplit
+                      blockrealize_stmts.push_back(stmts_for_blocksplit[i]);
+                  }
+                  else if (blocksplit_vector[i] == 0) {
+                      //blocksplit
+                      blockrealize_stmts.push_back(stmts_for_blocksplit[i]);
+                  }
+                  else if (blocksplit_vector[i] == -1) {
+                      //blocksplit
+                        auto block_node = tvm::runtime::make_object<tvm::tir::BlockNode>();
+                        block_node->name_hint = "block" + std::to_string(block_name_count);
+                        block_name_count++;
+                        block_node->body      = stmts_for_blocksplit[i];
+                        for (auto match_buffer : PointerInitMap[for_count]) {
+                            block_node->match_buffers.push_back(match_buffer);
+                        }
+                      
+                        tvm::tir::Block block(block_node);
+                        auto block_realize_node = tvm::runtime::make_object<tvm::tir::BlockRealizeNode>();
+                        // 2-1) iter_values: 실제 이 Block이 실행될 때
+                        //      For 루프 변수(i) 값을 넘겨주어야 함
+                        if(!is_start_zero){
+                          block_realize_node->iter_values = { index_var_offset };
+                        }
+                        else{
+                          block_realize_node->iter_values = { index_var };
+                        }
+                        // 2-2) predicate: 어떤 조건에서 실행되는가?
+                        //      단순 무조건 True인 경우는 tir::const_true() 사용
+                        block_realize_node->predicate = tvm::tir::const_true();
+                        // 2-3) block 연결
+                        block_realize_node->block = block;
+                        // BlockRealize 객체
+                        tvm::tir::Stmt block_realize = tvm::tir::BlockRealize(block_realize_node);
+                        blockrealize_stmts.push_back(block_realize);
+                  }
+              }
+            }
+            std::cout << std::endl;
+            std::cout << "blockrealize_stmts size: " << blockrealize_stmts.size() << std::endl;
+            tvm::tir::Stmt blocksplitbodyStmt;
+            if (blockrealize_stmts.size() == 1) {
+                blocksplitbodyStmt = blockrealize_stmts[0];
+            } else {
+                blocksplitbodyStmt = tvm::tir::SeqStmt(blockrealize_stmts);
+            }
+
+            is_reduction_loop = "";
+            for_count--;
+            NestedForloopIndex.pop_back();
+
+            if (!end_is_num){
+                // index_var = index_var - start
+                // tvm::tir::Var index_var_bound = tvm::tir::Var(index_var->name_hint + "_bound", tvm::DataType::Int(32));
+                return tvm::tir::LetStmt(index_var_bound, end, tvm::tir::For(index_var, start, index_var_bound, tvm::tir::ForKind::kSerial, blocksplitbodyStmt));
+
+            }
+
+            return tvm::tir::For(index_var, start, end, tvm::tir::ForKind::kSerial, blocksplitbodyStmt);
+        }
+
+
+    }
+
+
+    tvm::tir::Stmt VisitCompoundStmt(const clang::CompoundStmt* body, bool is_for_loop = false) {
+
+        // 자식중에 declstmt가 몇번째에 있는지를 확인하고, 만약 declstmt가 있다면 그 이후의 stmt들을 먼저 처리하고 declstmt에 input으로 전달
+        std::vector<tvm::tir::Stmt> stmts;
+
+        // 모든 자식 문장을 순회하며 변환
+        int cnt = 0;
+        for (const clang::Stmt* Child : body->children()) {
+            if (is_for_loop){
+              for (auto& [key, vec] : ReductionInitLoc) {
+                  //check if key have for_count after ":"
+                  if (key.find(":") != std::string::npos) {
+                      // ":" 이후의 문자열 추출
+                      std::string key_for_count = key.substr(key.find(":") + 1);
+                      // 추출한 문자열이 for_count와 같은지 확인
+                      if (key_for_count == std::to_string(for_count)) {
+                          vec.push_back(-1);  // vector에 0 추가
+                      }
+                  }
+              }
+            }
+            tvm::tir::Stmt stmt = std::get<tvm::tir::Stmt>(Visit_Stmt(Child));
+            //stmt is T.evalute(0) then skip
+            if (stmt->IsInstance<tvm::tir::EvaluateNode>()) {
+                auto eval_node = stmt.as<tvm::tir::EvaluateNode>();
+                if (const auto* int_imm = eval_node->value.as<tvm::tir::IntImmNode>()) {
+                    if (int_imm->value == 0 || int_imm->value == 1) {
+                        // pop_back vec
+                        for (auto& [key, vec] : ReductionInitLoc) {
+                            if (key.find(":") != std::string::npos) {
+                                std::string key_for_count = key.substr(key.find(":") + 1);
+                                if (key_for_count == std::to_string(for_count)) {
+                                    vec.pop_back();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            stmts.push_back(stmt);
+        }
+
+        // 먼저 ReductionInitLoc을 확인하여 1이 있는 key 찾기 
+        std::map<std::string, int> index_for_init;
+        // std::vector<int> index_for_init;
+        if (is_for_loop) {
+            for (auto& [var_key, op] : ReductionMap) {
+                std::string loc_key = var_key + ":" + std::to_string(for_count);
+                std::string loc_key_next = var_key + ":" + std::to_string(for_count + 1);
+                // ReductionInitLoc에 loc_key가 있는지 확인
+                if (ReductionInitLoc.find(loc_key) == ReductionInitLoc.end()) {
+                    std::cerr << "ReductionInitLoc에 " << loc_key << "가 존재하지 않습니다." << std::endl;
+                    continue;
+                }
+
+                std::vector<int> vec = ReductionInitLoc[loc_key];
+                //print vec
+                std::cout << "loc_key " <<  loc_key <<std::endl;
+                for (int i = 0; i < vec.size(); i++) {
+
+                    std::cout << vec[i] << " ";
+                }
+                std::cout << std::endl;
+                
+                auto it_2 = std::find(vec.begin(), vec.end(), 2); // 2 찾기
+                auto it_3 = std::find(vec.begin(), vec.end(), 3); // 3 찾기
+
+                // 1. it에 3가 있으면, loc_key_prev의 마지막 요소를 2으로 바꿈
+                if (it_3 != vec.end()) {
+                    if (for_count >= 2) { // for_count가 2 이상일 때만
+                        std::string loc_key_prev = var_key + ":" + std::to_string(for_count - 1);
+                        
+                        // 이전 loc_key가 ReductionInitLoc에 있는지 확인
+                        auto prev_it = ReductionInitLoc.find(loc_key_prev);
+                        if (prev_it != ReductionInitLoc.end()) {
+                            std::vector<int>& prev_vec = prev_it->second;
+                            if (!prev_vec.empty()) {
+                                prev_vec.back() = 2;
+                                std::cout << "loc_key_prev (" << loc_key_prev << ")의 마지막 요소를 2으로 변경했습니다." << std::endl;
+                            } else {
+                                std::cout << "loc_key_prev (" << loc_key_prev << ")의 벡터가 비어 있습니다." << std::endl;
+                            }
+                        } else {
+                            std::cout << "이전 loc_key(" << loc_key_prev << ")가 ReductionInitLoc에 존재하지 않습니다." << std::endl;
+                        }
+                    } else {
+                        std::cout << "for_count가 2 미만이므로 loc_key_prev를 수정하지 않습니다." << std::endl;
+                    }
+                }
+
+                 // 2. it에 2이 있는지 확인
+                if (it_2 != vec.end()) {
+                    // 2이 있으면, 2 이전에서 가장 가까운 1의 위치를 찾음
+                    // 1. it_2 위치를 찾음
+                    size_t index_2 = std::distance(vec.begin(), it_2);
+                    
+                    // 2. it_2 이전 부분에서 1을 찾음
+                    bool found = false;
+                    size_t closest_1_index = 0;
+                    for (size_t i = index_2; i > 0; --i) { // index_3부터 0까지 역순으로 탐색
+                        if (vec[i - 1] == 1) {
+                            closest_1_index = i - 1;
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if (found) {
+                        index_for_init[var_key] = closest_1_index;
+                        // index_for_init.push_back(closest_1_index);
+                        std::cout << "2 이전에서 가장 가까운 1의 위치: " << closest_1_index << std::endl;
+                    }else {
+                        // 2이 있는데 1이 없는 경우
+                        if (for_count >= 2) { // 4. for_count가 2 이상일 때만
+                            std::string loc_key_prev = var_key + ":" + std::to_string(for_count - 1);
+                            
+                            // 이전 loc_key가 ReductionInitLoc에 있는지 확인
+                            auto prev_it = ReductionInitLoc.find(loc_key_prev);
+                            if (prev_it != ReductionInitLoc.end()) {
+                                std::vector<int>& prev_vec = prev_it->second;
+                                if (!prev_vec.empty()) {
+                                    prev_vec.back() = 2;
+                                    std::cout << "loc_key_prev (" << loc_key_prev << ")의 마지막 요소를 2으로 변경했습니다." << std::endl;
+                                } else {
+                                    std::cout << "loc_key_prev (" << loc_key_prev << ")의 벡터가 비어 있습니다." << std::endl;
+                                }
+                            } else {
+                                std::cout << "이전 loc_key(" << loc_key_prev << ")가 ReductionInitLoc에 존재하지 않습니다." << std::endl;
+                            }
+                        } else {
+                            std::cout << "for_count가 2 미만이므로 loc_key_prev를 수정하지 않습니다." << std::endl;
+                        }
+                    }
+                }
+
+                // 추가적인 로직이 필요하면 여기에 작성
+            }
+        }
+
+        //index_for_init 이 1 이상이면
+        std::vector<int> remove_index;
+        if (index_for_init.size() > 0) {
+           
+            // index_for_init에 있는 값들을 순회하며 stmts에서 해당 위치의 Stmt를 찾아 init_stmts에 추가하고 stmts에서 제거
+            for (auto [key, index] : index_for_init) {
+                ReductionInitStmt[key] = stmts[index];
+                remove_index.push_back(index);          
+            }
+            // std::vector<tvm::tir::Stmt> init_stmts;
+            // for (size_t i = 0; i < index_for_init.size(); ++i) {
+            //     size_t index = index_for_init[i];
+            //     if (index < stmts.size()) {
+            //         init_stmts.push_back(stmts[index]);
+            //         stmts.erase(stmts.begin() + index);
+            //     }
+            // }
+            // if (init_stmts.size() > 1) {
+            //     ReductionInitStmt[for_count] = tvm::tir::SeqStmt(init_stmts);
+            // }
+            // else {
+            //     ReductionInitStmt[for_count] = init_stmts[0];
+            // }
+        }
+        //sort remove_index
+        std::sort(remove_index.begin(), remove_index.end());
+        //remove index
+        for (int i = remove_index.size() - 1; i >= 0; --i) {
+            stmts.erase(stmts.begin() + remove_index[i]);
+
+        }
+
+        
+        // 모든 문장들을 하나의 SeqStmt로 합침
+        if (!stmts.empty()) {
+            if (stmts.size() == 1) {
+                // 스테이트먼트가 하나만 있는 경우, SeqStmt 사용을 피하고 해당 스테이트먼트를 직접 반환
+                return stmts[0];
+            } else {
+                // 여러 개의 스테이트먼트가 있는 경우, SeqStmt로 합침
+                return tvm::tir::SeqStmt(stmts);
+            }
+        } else {
+            // 자식 문장이 없는 경우, 빈 Evaluate 문장을 반환
+            return tvm::tir::Evaluate(0);
+        }
+    }
+
+    ExprOrStmt VisitBinaryOperator(const clang::BinaryOperator *BO) {
+        tvm::PrimExpr left = std::get<tvm::PrimExpr>(Visit_Stmt(BO->getLHS())); 
+        tvm::PrimExpr right = std::get<tvm::PrimExpr>(Visit_Stmt(BO->getRHS()));   
+        switch (BO->getOpcode()) {
+            case clang::BO_Add:
+                return tvm::tir::Add(left, right);
+                break;
+            case clang::BO_Sub:
+                return tvm::tir::Sub(left, right);
+                break;
+            case clang::BO_Mul:
+                return tvm::tir::Mul(left, right);
+                // return tvm::tir::Evaluate(tvm::tir::Mul(left, right));
+                break;
+            case clang::BO_Div:
+                return tvm::tir::Div(left, right);
+                break;
+            // 다른 연산자들에 대해서도 유사하게 처리
+            case clang::BO_Assign: {
+                std::cout << "left: " << left << std::endl;
+                std::cout << "right: " << right << std::endl;
+                //check right is not integer or variable
+
+                //check left is ReductionVariables
+                bool reduction_var = false;
+                std::string reduction_op; 
+                std::string var_name;
+                if (const auto* var = left.as<tvm::tir::VarNode>()) {
+                    var_name = var->name_hint;
+                    auto it = ReductionMap.find(var_name);
+                    if (it != ReductionMap.end()) {
+                        reduction_var = true;
+                        reduction_op = it->second;
+                        std::cout << "VarNode is a reduction variable with key: " << it->first << std::endl;
+                        std::cout << "VarNode is a reduction variable with value: " << it->second << std::endl;
+                    }
+                } else if (const auto* buffer_load = left.as<tvm::tir::BufferLoadNode>()) {
+                    var_name = buffer_load->buffer->name;
+                    for (auto it = ReductionMap.begin(); it != ReductionMap.end(); ++it) {
+                        std::cout << it->first << " " << it->second << std::endl;
+                    }
+                    auto it = ReductionMap.find(var_name);
+                    if (it != ReductionMap.end()) {
+                        reduction_var = true;
+                        reduction_op = it->second;
+                        std::cout << "BufferLoad is a reduction variable with key: " << it->first << std::endl;
+                        std::cout << "BufferLoad is a reduction variable with value: " << it->second << std::endl;
+                    }
+                }
+
+                bool is_reduction;
+                std::string target_op_type;
+                if (reduction_op =="operator+"){
+                   is_reduction = reduction_var && (right.as<tvm::tir::AddNode>());
+                   target_op_type = "Add";
+                } else if (reduction_op =="operator-"){
+                   is_reduction = reduction_var && (right.as<tvm::tir::SubNode>());
+                   target_op_type = "Sub";
+                } else if (reduction_op =="operator*"){
+                   is_reduction = reduction_var && (right.as<tvm::tir::MulNode>());
+                   target_op_type = "Mul";
+                } 
+                // else if (reduction_op =="operator/"){
+                  //  is_reduction = reduction_var && (right.as<tvm::tir::DivNode>());
+                // } 
+                else if (reduction_op =="min"){
+                   is_reduction = reduction_var && (right.as<tvm::tir::MinNode>());
+                   target_op_type = "Min";
+                } else if (reduction_op =="max"){
+                   is_reduction = reduction_var && (right.as<tvm::tir::MaxNode>());
+                   target_op_type = "Max";
+                } else {
+                    is_reduction = false;
+                }
+                
+                if (is_reduction) {
+                    // ReductionChecker 인스턴스 생성 및 표현식 방문
+                    ReductionChecker checker(left, target_op_type);
+                    checker(right); // operator() 호출
+                    std::cout << "is_reduction: " << is_reduction << std::endl;
+                    if (checker.found) {
+                        std::cout << "reduction detected\n";
+
+                        // var name이 ReductionInitStmt에 있는지 확인
+                        std::string reduced_var_name = var_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = var_name + "@" + std::to_string(count);
+                            count++;
+                        }
+
+                        if (is_reduction_loop.empty()){
+                            is_reduction_loop = reduced_var_name;   
+                        }
+                        else{
+                            is_reduction_loop = is_reduction_loop + "|" + reduced_var_name;
+                        }
+                        //여기서 부터.
+                        tvm::tir::Region region;
+                        for (const auto& dim : BufferMap[var_name]->shape) {
+                            region.push_back(tvm::Range::FromMinExtent(
+                                tvm::tir::make_const(dim.dtype(), 0),  // 시작점 (min) = 0
+                                dim                                   // 길이 (extent) = dim
+                            ));
+                        }
+                        tvm::tir::BufferRegion buffer_region(BufferMap[var_name], region);                                                 
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back()  = 3;
+                        tvm::tir::Var init_var = input_param_tmp[var_name]; 
+                        const auto* buffer_load = left.as<tvm::tir::BufferLoadNode>();
+                        // tvm::tir::Stmt init_stmt = tvm::tir::BufferStore(
+                        //     buffer_load->buffer,       // 저장할 대상 버퍼
+                        //     tvm::tir::BufferLoad(      // BufferLoad로 읽은 값을 다시 저장
+                        //         buffer_load->buffer, 
+                        //         buffer_load->indices
+                        //     ),
+                        //     buffer_load->indices       // 동일한 인덱스를 사용
+                        // );
+                        //T.evaluate(0)
+                        tvm::tir::Stmt init_stmt = tvm::tir::Evaluate(1);
+                        ReductionInitStmt[reduced_var_name] = init_stmt;
+                    }
+                }else if(reduction_var){
+                    //init reduction variable
+                    std::string reduced_var_name = var_name;
+                    int count = 0;
+                    bool in_reductionmap = true;
+                    while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                        reduced_var_name = var_name + "@" + std::to_string(count);
+                        //reductionmap 에 있는지 확인
+                        auto it = ReductionMap.find(reduced_var_name);
+                        if (it == ReductionMap.end()) {
+                            in_reductionmap = false;
+                            break;
+                        }
+                        count++;
+                    }
+                    if (in_reductionmap)
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back() = 1;
+                }
+
+                if (auto bufferLoad = left.as<tvm::tir::BufferLoadNode>()) {
+                  //find buffer in input_param_buffer_tmp using bufferLoad->buffer
+                  tvm::tir::Var find_var;
+                  for (auto it = input_param_buffer_tmp.begin(); it != input_param_buffer_tmp.end(); ) {
+                      if (it->second == bufferLoad->buffer) {
+                          find_var = it->first;
+                          break;
+                      } else {
+                          ++it; // 다음 요소로 이동
+                      }
+                  }
+                  //check find_var in change_var
+                  for (auto it = change_var.begin(); it != change_var.end(); ) {
+                      if (VarEqual(it->first, find_var)) {
+                          it->second = true;
+                          break;
+                      } else {
+                          ++it; // 다음 요소로 이동
+                      }
+                  }
+
+                  return tvm::tir::BufferStore(bufferLoad->buffer, right, bufferLoad->indices);
+                }
+                else if (auto var = left.as<tvm::tir::VarNode>()) {
+// if (auto var_right = right.as<tvm::tir::VarNode>()) {
+//         // Destination buffer directly from BufferMap
+//         auto dst_buffer_it = BufferMap.find(var->name_hint);
+//         if (dst_buffer_it != BufferMap.end()) {
+//             tvm::tir::Buffer dst_buffer = dst_buffer_it->second;
+
+//             // Source buffer directly from BufferMap
+//             auto src_buffer_it = BufferMap.find(var_right->name_hint);
+//             if (src_buffer_it != BufferMap.end()) {
+//                 tvm::tir::Buffer src_buffer = src_buffer_it->second;
+
+//                 int64_t buffer_size = 1;
+
+//                 // 버퍼 크기 계산 (shape)
+//                 for (const auto& dim : src_buffer->shape) {
+//                     if (auto intImm = dim.as<tvm::IntImmNode>()) {
+//                         buffer_size *= intImm->value;
+//                     } else {
+//                         LOG(FATAL) << "Buffer shape must be static for loop-based copy.";
+//                     }
+//                 }
+
+//                 // 루프 변수 선언
+//                 tvm::tir::Var idx("idx", tvm::runtime::DataType::Int(32));
+
+//                 // 인덱스 배열 생성
+//                 tvm::Array<tvm::PrimExpr> indices = {idx};
+
+//                 // 루프 기반 복사 생성
+//                 auto loop_body = tvm::tir::For(
+//                     idx,                                                 // Loop variable
+//                     tvm::IntImm(tvm::runtime::DataType::Int(32), 0),     // Start
+//                     tvm::IntImm(tvm::runtime::DataType::Int(32), buffer_size), // End
+//                     tvm::tir::ForKind::kSerial,                          // For loop type
+//                     tvm::tir::BufferStore(                               // Store operation
+//                         dst_buffer,                                      // Destination buffer
+//                         tvm::tir::BufferLoad(src_buffer, indices),       // Load from source buffer
+//                         indices                                          // Indices for destination buffer
+//                     )
+//                 );
+
+//                 auto dummy_stmt = tvm::tir::Evaluate(tvm::IntImm(tvm::runtime::DataType::Int(32), 1)); // 의미 없는 빈 평가
+
+//                 // SeqStmt로 감싸기
+//                 auto wrapped_body = tvm::tir::SeqStmt({
+//                     dummy_stmt,  // 의미 없는 스테이트먼트
+//                     loop_body    // 원래 루프 바디
+//                 });
+
+//                 return wrapped_body;
+
+//             } else {
+//                 LOG(FATAL) << "Source buffer not found for var: " << var_right->name_hint;
+//             }
+//         } else {
+//             LOG(FATAL) << "Destination buffer not found for var: " << var->name_hint;
+//         }
+//     }
+                  auto varIt = IndexVarMap.find(var->name_hint);
+                  if (varIt != IndexVarMap.end()) {
+                    return tvm::tir::LetStmt(varIt->second, right, tvm::tir::Evaluate(0));
+                  }
+                }
+                break;
+            }
+            case clang::BO_LT:
+                return tvm::tir::LT(left, right);
+                break;
+            case clang::BO_LE:
+                return tvm::tir::LE(left, right);
+                break;
+            case clang::BO_GT:
+                return tvm::tir::GT(left, right);
+                break;
+            case clang::BO_GE:
+                return tvm::tir::GE(left, right);
+                break;
+            case clang::BO_EQ:
+                return tvm::tir::EQ(left, right);
+                break;
+            case clang::BO_NE:
+                return tvm::tir::NE(left, right);
+                break;
+            //&&
+            case clang::BO_LAnd:
+                return tvm::tir::And(left, right);
+                break;
+            //||
+            case clang::BO_LOr:
+                return tvm::tir::Or(left, right);
+                break;
+            //%
+            case clang::BO_Rem:
+                return tvm::tir::Mod(left, right);
+                break;
+            
+            default:
+                llvm::errs() << "Unsupported binary operator.\n";
+                return tvm::tir::Evaluate(tvm::IntImm(tvm::DataType::Int(32), 0));
+        }
+    }
+    ExprOrStmt VisitCompoundAssignOperator(const clang::BinaryOperator *CAO) {
+        tvm::PrimExpr left = std::get<tvm::PrimExpr>(Visit_Stmt(CAO->getLHS())); 
+        tvm::PrimExpr right = std::get<tvm::PrimExpr>(Visit_Stmt(CAO->getRHS())); 
+        llvm::errs() << "CompoundAssignOperator----------------------\n";      
+        
+        if (const auto* bufferLoad = left.as<tvm::tir::BufferLoadNode>()) {
+            tvm::tir::Var find_var;
+            for (auto it = input_param_buffer_tmp.begin(); it != input_param_buffer_tmp.end(); ) {
+                if (it->second == bufferLoad->buffer) {
+                    find_var = it->first;
+                    break;
+                } else {
+                    ++it; // 다음 요소로 이동
+                }
+            }
+            //check find_var in change_var
+            for (auto it = change_var.begin(); it != change_var.end(); ) {
+                if (VarEqual(it->first, find_var)) {
+                    it->second = true;
+                    break;
+                } else {
+                    ++it; // 다음 요소로 이동
+                }
+            }
+
+            bool is_reduction = false;
+            std::string reduction_op; 
+            std::string buffer_name = bufferLoad->buffer->name;
+            for (auto it = ReductionMap.begin(); it != ReductionMap.end(); ++it) {
+                std::cout << it->first << " " << it->second << std::endl;
+            }
+            auto it = ReductionMap.find(buffer_name);
+            if (it != ReductionMap.end()) {
+                is_reduction = true;
+                reduction_op = it->second;
+                std::cout << "BufferLoad is a reduction variable with key: " << it->first << std::endl;
+                std::cout << "BufferLoad is a reduction variable with value: " << it->second << std::endl;
+            }
+            
+
+            switch (CAO->getOpcode()) {
+                case clang::BO_AddAssign:
+                    if (is_reduction && reduction_op == "operator+") {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        if (is_reduction_loop.empty()){
+                            is_reduction_loop = reduced_var_name;   
+                        }
+                        else{
+                            is_reduction_loop = is_reduction_loop + "|" + reduced_var_name;
+                        }
+                        //여기서 부터.
+                                                          
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back()  = 3;
+                        // tvm::tir::Stmt init_stmt = tvm::tir::BufferStore(
+                        //     bufferLoad->buffer,       // 저장할 대상 버퍼
+                        //     tvm::tir::BufferLoad(      // BufferLoad로 읽은 값을 다시 저장
+                        //         bufferLoad->buffer, 
+                        //         bufferLoad->indices
+                        //     ),
+                        //     bufferLoad->indices       // 동일한 인덱스를 사용
+                        // );
+                        tvm::tir::Stmt init_stmt = tvm::tir::Evaluate(1);
+                        ReductionInitStmt[reduced_var_name] = init_stmt;
+                    }
+                    else if (is_reduction) {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back() = 1;
+                    }
+                    return tvm::tir::BufferStore(bufferLoad->buffer, 
+                                                tvm::tir::Add(left, right), 
+                                                bufferLoad->indices);
+                case clang::BO_SubAssign:
+                    if (is_reduction && reduction_op == "operator-") {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        if (is_reduction_loop.empty()){
+                            is_reduction_loop = reduced_var_name;   
+                        }
+                        else{
+                            is_reduction_loop = is_reduction_loop + "|" + reduced_var_name;
+                        }                         
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back()  = 3;
+                        // tvm::tir::Stmt init_stmt = tvm::tir::BufferStore(
+                        //     bufferLoad->buffer,       // 저장할 대상 버퍼
+                        //     tvm::tir::BufferLoad(      // BufferLoad로 읽은 값을 다시 저장
+                        //         bufferLoad->buffer, 
+                        //         bufferLoad->indices
+                        //     ),
+                        //     bufferLoad->indices       // 동일한 인덱스를 사용
+                        // );
+                        tvm::tir::Stmt init_stmt = tvm::tir::Evaluate(1);
+                        ReductionInitStmt[reduced_var_name] = init_stmt;
+                    }
+                    else if (is_reduction) {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back() = 1;
+                    }
+                    return tvm::tir::BufferStore(bufferLoad->buffer, 
+                                                tvm::tir::Sub(left, right), 
+                                                bufferLoad->indices);
+                case clang::BO_MulAssign:
+                    if (is_reduction && reduction_op == "operator*") {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        if (is_reduction_loop.empty()){
+                            is_reduction_loop = reduced_var_name;   
+                        }
+                        else{
+                            is_reduction_loop = is_reduction_loop + "|" + reduced_var_name;
+                        }                         
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back()  = 3;
+                        // tvm::tir::Stmt init_stmt = tvm::tir::BufferStore(
+                        //     bufferLoad->buffer,       // 저장할 대상 버퍼
+                        //     tvm::tir::BufferLoad(      // BufferLoad로 읽은 값을 다시 저장
+                        //         bufferLoad->buffer, 
+                        //         bufferLoad->indices
+                        //     ),
+                        //     bufferLoad->indices       // 동일한 인덱스를 사용
+                        // );
+                        tvm::tir::Stmt init_stmt = tvm::tir::Evaluate(1);
+                        ReductionInitStmt[reduced_var_name] = init_stmt;
+                    }
+                    else if (is_reduction) {
+                        std::string reduced_var_name = buffer_name;
+                        int count = 0;
+                        while(ReductionInitStmt.find(reduced_var_name) != ReductionInitStmt.end()) {
+                            reduced_var_name = buffer_name + "@" + std::to_string(count);
+                            count++;
+                        }
+                        ReductionInitLoc[reduced_var_name+":"+ std::to_string(for_count)].back() = 1;
+                    }
+                    return tvm::tir::BufferStore(bufferLoad->buffer, 
+                                                tvm::tir::Mul(left, right), 
+                                                bufferLoad->indices);
+                case clang::BO_DivAssign:
+                    // if (is_reduction && reduction_op == "operator/") {
+                    //     is_reduction_loop = buffer_name;
+                                                    
+                    //     ReductionInitLoc[buffer_name+":"+ std::to_string(for_count)].back()  = 3;
+                    //     tvm::tir::Stmt init_stmt = tvm::tir::BufferStore(
+                    //         bufferLoad->buffer,       // 저장할 대상 버퍼
+                    //         tvm::tir::BufferLoad(      // BufferLoad로 읽은 값을 다시 저장
+                    //             bufferLoad->buffer, 
+                    //             bufferLoad->indices
+                    //         ),
+                    //         bufferLoad->indices       // 동일한 인덱스를 사용
+                    //     );
+                    //     ReductionInitStmt[buffer_name] = init_stmt;
+                    // }
+                    // else if (is_reduction) {
+                    //     ReductionInitLoc[buffer_name+":"+ std::to_string(for_count)].back() = 1;
+                    // }
+                    return tvm::tir::BufferStore(bufferLoad->buffer, 
+                                                tvm::tir::Div(left, right), 
+                                                bufferLoad->indices);
+            }
+        } 
+        // else if (const auto* var = left.as<tvm::tir::VarNode>()) {
+        //     tvm::PrimExpr updatedValue;
+        //     switch (CAO->getOpcode()) {
+        //         case clang::BO_AddAssign:
+        //             updatedValue = tvm::tir::Add(left, right);
+        //             break; 
+        //         case clang::BO_SubAssign:
+        //             updatedValue = tvm::tir::Sub(left, right);
+        //             break;
+        //         case clang::BO_MulAssign:
+        //             updatedValue = tvm::tir::Mul(left, right);
+        //             break;
+        //     }
+        //     auto varIt = IndexVarMap.find(var->name_hint);
+        //     if (varIt != IndexVarMap.end()) {
+        //       return tvm::tir::LetStmt(varIt->second, updatedValue, tvm::tir::Evaluate(0));
+        //     }
+        // }
+    }
+    
+
+    tvm::PrimExpr Getarray_index(const clang::Expr *expr) {
+        // if (const clang::IntegerLiteral *IL = llvm::dyn_cast<clang::IntegerLiteral>(expr)) {
+        //     int value = IL->getValue().getSExtValue();
+        //     return tvm::IntImm(tvm::DataType::Int(32), value);
+        // }
+        // //decl
+        // else if (const clang::DeclRefExpr *DRE = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+        //     return std::get<tvm::PrimExpr>(VisitDeclRefExpr(DRE));
+        // }
+        // //implicitcast
+        // else if (const clang::ImplicitCastExpr *ICE = llvm::dyn_cast<clang::ImplicitCastExpr>(expr)) {
+        //     return std::get<tvm::PrimExpr>(VisitImplicitCastExpr(ICE));
+        // }
+        // //arraysubscript
+        // else if (const clang::ArraySubscriptExpr *ASE = llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
+        //     return std::get<tvm::PrimExpr>(VisitArraySubscriptExpr(ASE));
+        // }
+        return std::get<tvm::PrimExpr>(Visit_Stmt(expr));
+        expr->dumpColor();
+        throw std::runtime_error("Unsupported array index expression");
+        // return tvm::IntImm(tvm::DataType::Int(32), 0);
+    }
+
+    // ExprOrStmt VisitImplicitCastExpr(const clang::ImplicitCastExpr *ICE) {
+    //     const clang::Expr *subExpr = ICE->getSubExpr();
+    //     return Visit_Stmt(subExpr);
+    // }
+    ExprOrStmt VisitImplicitCastExpr(const clang::ImplicitCastExpr *ICE) {
+        const clang::Expr *subExpr = ICE->getSubExpr();
+        ExprOrStmt subExprResult = Visit_Stmt(subExpr);
+
+        // 서브 표현식의 타입과 현재 표현식의 타입 가져오기
+        clang::QualType srcType = subExpr->getType();
+        clang::QualType destType = ICE->getType();
+
+        // 타입이 동일한 경우, 서브 표현식의 결과를 그대로 반환
+        if (srcType == destType) {
+            return subExprResult;
+        }
+
+        // 타입이 다른 경우, 형변환 수행
+        tvm::DataType srcDType = GetDataType(srcType);
+        tvm::DataType destDType = GetDataType(destType);
+
+        // subExprResult에서 tvm::PrimExpr 추출
+        tvm::PrimExpr subExprPrim = std::get<tvm::PrimExpr>(subExprResult);
+
+        // TIR에서 형변환 표현식 생성
+        tvm::PrimExpr castExpr = tvm::cast(destDType, subExprPrim);
+
+        return castExpr;
+    }
+
+    ExprOrStmt VisitCStyleCastExpr(const clang::CStyleCastExpr *CSC) {
+        const clang::Expr *subExpr = CSC->getSubExpr();
+        ExprOrStmt subExprResult = Visit_Stmt(subExpr);
+
+        // 서브 표현식의 타입과 현재 표현식의 타입 가져오기
+        clang::QualType srcType = subExpr->getType();
+        clang::QualType destType = CSC->getType();
+
+        // 타입이 동일한 경우, 서브 표현식의 결과를 그대로 반환
+        if (srcType == destType) {
+            return subExprResult;
+        }
+
+        // 타입이 다른 경우, 형변환 수행
+        tvm::DataType srcDType = GetDataType(srcType);
+        tvm::DataType destDType = GetDataType(destType);
+
+        // subExprResult에서 tvm::PrimExpr 추출
+        tvm::PrimExpr subExprPrim = std::get<tvm::PrimExpr>(subExprResult);
+
+        // TIR에서 형변환 표현식 생성
+        tvm::PrimExpr castExpr = tvm::cast(destDType, subExprPrim);
+
+        return castExpr;
+    }
+    //VisitParenExpr
+    ExprOrStmt VisitParenExpr(const clang::ParenExpr *PE) {
+        return Visit_Stmt(PE->getSubExpr());
+    }
+
+    ExprOrStmt VisitConditionalOperator(const clang::ConditionalOperator *CO) {
+        tvm::PrimExpr cond = std::get<tvm::PrimExpr>(Visit_Stmt(CO->getCond()));
+        tvm::PrimExpr trueExpr = std::get<tvm::PrimExpr>(Visit_Stmt(CO->getTrueExpr()));
+        tvm::PrimExpr falseExpr = std::get<tvm::PrimExpr>(Visit_Stmt(CO->getFalseExpr()));
+
+        return tvm::tir::Select(cond, trueExpr, falseExpr);
+    }
+    
+    ExprOrStmt VisitIfStmt(const clang::IfStmt *IS) {
+        // 조건식 방문 및 PrimExpr로 변환
+        tvm::PrimExpr cond = std::get<tvm::PrimExpr>(Visit_Stmt(IS->getCond()));
+
+        // 'then' 블록 방문 및 Stmt로 변환
+        tvm::tir::Stmt thenStmt = std::get<tvm::tir::Stmt>(Visit_Stmt(IS->getThen()));
+
+        // 'else' 블록이 존재하는 경우, 방문 및 Stmt로 변환
+        tvm::tir::Stmt elseStmt;
+        if (IS->getElse()) {
+            elseStmt = std::get<tvm::tir::Stmt>(Visit_Stmt(IS->getElse()));
+        } else {
+            // Else 블록이 없는 경우, Evaluate(0)을 사용하여 빈 else 블록을 명시적으로 표현
+            elseStmt = {};
+        }
+
+        // TVM TIR IfThenElse 구조 생성
+        return tvm::tir::IfThenElse(cond, thenStmt, elseStmt);
+    }
+
+    ExprOrStmt VisitArraySubscriptExpr(const clang::ArraySubscriptExpr *ASE) {
+        // 배열 차원과 인덱스를 저장할 벡터
+        std::vector<tvm::PrimExpr> indices;
+        std::string arrayName;
+
+        const clang::Expr *currentExpr = ASE;
+
+        // 중첩된 ArraySubscriptExpr을 순환하면서 최하위 DeclRefExpr을 찾아 배열 이름을 추출
+        while (const auto *subscriptExpr = clang::dyn_cast<clang::ArraySubscriptExpr>(currentExpr)) {
+            // 인덱스 표현식 추출 및 변환
+            const clang::Expr *indexExpr = subscriptExpr->getIdx();
+            tvm::PrimExpr indexTIR = Getarray_index(indexExpr);  // 인덱스 표현식을 TIR로 변환
+            indices.insert(indices.begin(), indexTIR);  // 최하위 인덱스부터 벡터에 삽입
+            currentExpr = subscriptExpr->getBase()->IgnoreImpCasts();
+        }
+
+        // DeclRefExpr 또는 MemberExpr에서 배열 이름 추출
+        if (const clang::DeclRefExpr *DRE = clang::dyn_cast<clang::DeclRefExpr>(currentExpr)) {
+            if (const clang::ValueDecl *VD = DRE->getDecl()) {
+                arrayName = VD->getNameAsString();
+            }
+        } else if (const clang::MemberExpr *ME = clang::dyn_cast<clang::MemberExpr>(currentExpr)) {
+            // 구조체 멤버 접근 처리
+            std::string structName;
+            std::string memberName = ME->getMemberDecl()->getNameAsString();
+            
+            if (const clang::DeclRefExpr *structDRE = clang::dyn_cast<clang::DeclRefExpr>(ME->getBase()->IgnoreImpCasts())) {
+                structName = structDRE->getDecl()->getNameAsString();
+            }
+
+            if (!structName.empty() && !memberName.empty()) {
+                arrayName = structName + "." + memberName;
+            } else {
+                llvm::errs() << "Error: Failed to extract struct and member names.\n";
+            }
+        }
+        
+        if (arrayName.empty()) {
+            throw std::runtime_error("Buffer with name " + arrayName + " not found or not properly declared.");
+        }else if(BufferMap.find(arrayName) == BufferMap.end()){
+            //add arrayName to BufferMap
+            // check currentExpr type
+            if (const clang::DeclRefExpr *DRE = clang::dyn_cast<clang::DeclRefExpr>(currentExpr)){
+                if (const clang::VarDecl *Var = clang::dyn_cast<clang::VarDecl>(DRE->getDecl()))  {
+                    //fill 
+                    std::string varName = Var->getNameAsString();
+                    clang::QualType varType = Var->getType();
+                    if (varType->isArrayType()) {
+                        // 배열 타입인 경우
+                        std::vector<tvm::PrimExpr> shape = GetShape(varType);
+                        std::vector<tvm::PrimExpr> user_provided_shape;
+                        if (ShapeMap.find(varName) != ShapeMap.end()) {
+                          user_provided_shape = ShapeMap[varName];
+                        }
+
+                        if (!user_provided_shape.empty() && !AreShapesEqual(shape, user_provided_shape)) {
+                            llvm::errs() << "Error: User-provided shape does not match the actual shape of the array\n";
+                            std::exit(EXIT_FAILURE);;
+                        }
+                        
+          
+                        auto elementType = clang::QualType(varType->getArrayElementTypeNoTypeQual(), 0);
+                        tvm::DataType dtype = GetDataType(elementType);
+                        tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+
+                        // 맵 업데이트
+                        tvm::tir::Var var = tvm::tir::Var(varName, tvm::DataType::Handle());
+                        // input_param_tmp[varName] = buffer->data;
+                        // input_param_buffer_tmp[buffer->data] = buffer;
+                        input_param_tmp[varName] = var;
+                        input_param_buffer_tmp[var] = buffer;
+
+                        BufferMap[varName] = buffer;
+
+                        std::cout << "Buffer for array '" << varName << "' added to BufferMap.\n";
+                    }
+                    else if (varType->isPointerType()) {
+                        std::vector<tvm::PrimExpr> user_provided_shape;
+                        if (ShapeMap.find(varName) != ShapeMap.end()) {
+                          user_provided_shape = ShapeMap[varName];
+                        }
+  
+                        if (user_provided_shape.empty()) {
+                            // 포인터 변수의 경우, shape가 비어 있으면 동적 크기로 처리
+                            std::vector<tvm::PrimExpr> initialShape; // 초기 shape 설정
+                            tvm::tir::Var initialSizeVar("size_" + varName, tvm::DataType::Int(32));
+                            initialShape.push_back(initialSizeVar);
+
+                            // 첫 번째 포인터 처리를 시작으로 버퍼 생성
+                            tvm::tir::Buffer buffer = CreateNestedBuffer(varType, varName, initialShape);
+
+                            // 생성된 버퍼와 관련 변수를 저장
+                            tvm::tir::Var var(varName, tvm::DataType::Handle());
+                            input_param_tmp[varName] = var;
+                            input_param_buffer_tmp[var] = buffer;
+                            BufferMap[varName] = buffer;
+                        }
+                        else {
+                            // 사용자가 제공한 shape를 사용하여 버퍼 생성
+                            //element type 추출
+                            clang::QualType elementType = varType->getPointeeType();
+                            tvm::DataType dtype = GetDataType(elementType);
+                            tvm::tir::Buffer buffer = tvm::tir::decl_buffer(user_provided_shape, dtype, varName);
+                            // input_params.push_back(buffer->data);
+                            tvm::tir::Var var(varName,tvm::DataType::Handle());
+                            input_param_tmp[varName] = var;
+                            input_param_buffer_tmp[var] = buffer;
+
+                            // input_param_tmp[varName] = buffer->data;
+                            // input_param_buffer_tmp[buffer->data] = buffer;
+                            BufferMap[varName] = buffer;
+                        }
+        
+                        std::cout << "Buffer for pointer '" << varName << "' added to BufferMap.\n";
+                    }
+                }
+            }
+        }
+
+        // 배열 이름에 해당하는 Buffer 참조
+        tvm::tir::Buffer buffer = BufferMap[arrayName];
+
+        // Buffer에서 특정 위치 값을 로드하는 TIR 표현식 생성
+        return tvm::tir::BufferLoad(buffer, indices);
+    }
+
+    ExprOrStmt VisitMemberExpr(const clang::MemberExpr *ME) {
+    // 구조체 이름과 멤버 이름 추출
+    std::string structName;
+    std::string memberName = ME->getMemberDecl()->getNameAsString();
+
+    // Base가 DeclRefExpr인지 확인 (예: st)
+    if (const clang::DeclRefExpr *structDRE = llvm::dyn_cast<clang::DeclRefExpr>(ME->getBase()->IgnoreImpCasts())) {
+        structName = structDRE->getDecl()->getNameAsString();
+    }
+
+    if (!structName.empty() && !memberName.empty()) {
+        // 멤버 이름 생성 (예: "st.a")
+        std::string fullName = structName + "." + memberName;
+        llvm::errs() << "Accessing member: " << fullName << "\n";
+        if(BufferMap.find(fullName) != BufferMap.end()){
+            // 배열 이름에 해당하는 Buffer 참조
+            tvm::tir::Buffer buffer = BufferMap[fullName];
+
+            // Buffer에서 특정 위치 값을 로드하는 TIR 표현식 생성
+            return tvm::tir::BufferLoad(buffer, {0});
+        } else {
+            throw std::runtime_error("Error: Buffer with name '" + fullName + "' not found in BufferMap.");
+        }
+
+    } else {
+        llvm::errs() << "Failed to extract struct or member name.\n";
+        std::exit(EXIT_FAILURE);;
+    }
+
+}
+
+    void Visit_Stmt_for_index(const Stmt *S) {
+        // ForStmt인지 확인
+        if (const ForStmt *FS = dyn_cast<ForStmt>(S)) {
+            // 루프 초기화 변수 얻기
+            FS->getInit()->dumpColor();
+            tvm::tir::Var index_var = processindexvar(FS->getInit());
+            std::cout << "For loop init variable: " << index_var->name_hint << std::endl;
+            
+            // 루프 바디에 대해서도 재귀적으로 처리 (자식 노드를 탐색)
+            if (const Stmt *body = FS->getBody()) {
+                if (const CompoundStmt *CS = dyn_cast<CompoundStmt>(body)) {
+                    for (const Stmt *child : CS->children()) {
+                        Visit_Stmt_for_index(child);  // 재귀적으로 자식 노드를 탐색
+                    }
+                } else {
+                    Visit_Stmt_for_index(body);  // 재귀적으로 자식 노드를 탐색
+                }
+            }
+        }
+        else{
+        // 자식 노드가 존재하는 경우 반복문을 재귀적으로 방문
+          for (const Stmt *child : S->children()) {
+              Visit_Stmt_for_index(child);  // 자식 노드를 방문하여 초기화 값 탐색
+          }
+        }
+        
+    }
+    
+    ExprOrStmt Visit_Stmt(const Stmt *S) {
+        if (const ForStmt *FS = dyn_cast<ForStmt>(S)) {
+          llvm::errs() << "Forstmt\n";
+          return VisitForStmt(FS);
+        }
+        //binop
+        else if (const clang::BinaryOperator *BO = llvm::dyn_cast<clang::BinaryOperator>(S)) {
+            if (BO->isCompoundAssignmentOp()) {
+              llvm::errs() << "CompoundAssignmentOperator_start\n";
+                ExprOrStmt result = VisitCompoundAssignOperator(BO);
+                llvm::errs() << "CompoundAssignmentOperator_end\n";
+                return result;
+            }
+            else{
+                llvm::errs() << "BinaryOperator_start\n";
+                ExprOrStmt result = VisitBinaryOperator(BO);
+                llvm::errs() << "BinaryOperator_end\n";
+                return result;
+            }
+        }
+        else if (const clang::MemberExpr *ME = llvm::dyn_cast<clang::MemberExpr>(S)) {
+            llvm::errs() << "MemberExpr_start\n";
+            ExprOrStmt result = VisitMemberExpr(ME);
+            llvm::errs() << "MemberExpr_end\n";
+            return result;
+        }
+        else if (const ArraySubscriptExpr *ASE = dyn_cast<ArraySubscriptExpr>(S)) {
+            llvm::errs() << "ArraySubscriptExpr_start\n";
+            ExprOrStmt result = VisitArraySubscriptExpr(ASE);
+            llvm::errs() << "ArraySubscriptExpr_end\n";
+            return result;  // ASE를 처리하는 특별한 방문 함수 호출
+        }
+        //integerliteral
+        else if (const clang::IntegerLiteral *IL = llvm::dyn_cast<clang::IntegerLiteral>(S)) {
+            llvm::errs() << "IntegerLiteral_start\n";
+            ExprOrStmt result = VisitIntegerLiteral(IL);
+            llvm::errs() << "IntegerLiteral_end\n";
+            return result;
+        }
+        else if (const clang::FloatingLiteral *FL = llvm::dyn_cast<clang::FloatingLiteral>(S)) {
+            llvm::errs() << "FloatingLiteral_start\n";
+            ExprOrStmt result = VisitFloatingLiteral(FL);
+            llvm::errs() << "FloatingLiteral_end\n";
+            return result;
+        }
+        //implicitcast
+        else if (const clang::ImplicitCastExpr *ICE = llvm::dyn_cast<clang::ImplicitCastExpr>(S)) {
+            llvm::errs() << "ImplicitCastExpr_start\n";
+            ExprOrStmt result = VisitImplicitCastExpr(ICE);
+            llvm::errs() << "ImplicitCastExpr_end\n";
+            return result;
+        }
+        //CStyleCastExpr
+        else if (const clang::CStyleCastExpr *CCE = llvm::dyn_cast<clang::CStyleCastExpr>(S)) {
+            llvm::errs() << "CStyleCastExpr_start\n";
+            ExprOrStmt result = VisitCStyleCastExpr(CCE);
+            llvm::errs() << "CStyleCastExpr_end\n";
+            return result;
+        }
+        
+        //declref
+        else if (const clang::DeclRefExpr *DRE = llvm::dyn_cast<clang::DeclRefExpr>(S)) {
+            llvm::errs() << "DeclRefExpr_start\n";
+            ExprOrStmt result = VisitDeclRefExpr(DRE);
+            llvm::errs() << "DeclRefExpr_end\n";
+            return result;
+        }
+        //declstmt
+        else if (const clang::DeclStmt *DS = llvm::dyn_cast<clang::DeclStmt>(S)) {
+            llvm::errs() << "DeclStmt_start\n";
+            ExprOrStmt result = VisitDeclStmt(DS);
+            llvm::errs() << "DeclStmt_end\n";
+            return result;
+        }
+        else if (const clang::CallExpr *CE = llvm::dyn_cast<clang::CallExpr>(S)) {
+            llvm::errs() << "CallExpr_start\n";
+            ExprOrStmt result = VisitCallExpr(CE);
+            llvm::errs() << "CallExpr_end\n";
+            return result;
+        }
+        else if (const clang::UnaryOperator *UO = llvm::dyn_cast<clang::UnaryOperator>(S)) {
+            llvm::errs() << "UnaryOperator_start\n";
+            ExprOrStmt result = VisitUnaryOperator(UO);
+            llvm::errs() << "UnaryOperator_end\n";
+            return result;
+        }
+        //parenexpr
+        else if (const clang::ParenExpr *PE = llvm::dyn_cast<clang::ParenExpr>(S)) {
+            llvm::errs() << "ParenExpr_start\n";
+            ExprOrStmt result = VisitParenExpr(PE);
+            llvm::errs() << "ParenExpr_end\n";
+            return result;
+        }
+        //attribute stmt
+        else if (const clang::AttributedStmt *AS = llvm::dyn_cast<clang::AttributedStmt>(S)) {
+            llvm::errs() << "AttributedStmt_start\n";
+            ExprOrStmt result = VisitAttributedStmt(AS);
+            llvm::errs() << "AttributedStmt_end\n";
+            return result;
+        }
+        else if(const clang::ConditionalOperator *CO = llvm::dyn_cast<clang::ConditionalOperator>(S)){
+            llvm::errs() << "ConditionalOperator_start\n";
+            ExprOrStmt result = VisitConditionalOperator(CO);
+            llvm::errs() << "ConditionalOperator_end\n";
+            return result;
+        }
+        //if stmt
+        else if (const clang::IfStmt *IS = llvm::dyn_cast<clang::IfStmt>(S)) {
+            llvm::errs() << "IfStmt_start\n";
+            ExprOrStmt result = VisitIfStmt(IS);
+            llvm::errs() << "IfStmt_end\n";
+            return result;
+        }
+        else if (const clang::CompoundStmt *CS = llvm::dyn_cast<clang::CompoundStmt>(S)) {
+            llvm::errs() << "CompoundStmt_start\n";
+            ExprOrStmt result = VisitCompoundStmt(CS);
+            llvm::errs() << "CompoundStmt_end\n";
+            return result;
+        }
+        //bool
+        else if (const clang::CXXBoolLiteralExpr *BLE = llvm::dyn_cast<clang::CXXBoolLiteralExpr>(S)) {
+            llvm::errs() << "BoolLiteral_start\n";
+            ExprOrStmt result = VisitCXXBoolLiteralExpr(BLE);
+            llvm::errs() << "BoolLiteral_end\n";
+            return result;
+        }
+        //OMP related directive
+        // else if
+        //error
+        else {
+            llvm::errs() << "Unsupported Stmt\n";
+            S->dumpColor();
+            return tvm::tir::Stmt();
+        }
+    }
+
+    tvm::tir::PrimFunc VisitChild(const Stmt *S,std::string MainFilePath, std::vector<std::string> PrivateVarList) {
+        if (S) {
+            // S->dumpColor();
+            for (const Stmt *Child : S->children()) {
+                if (const Stmt *Child = dyn_cast<Stmt>(S)) {
+                    tvm::tir::Stmt body = std::get<tvm::tir::Stmt>(Visit_Stmt(Child));
+                    std::cout << body << std::endl;
+                  
+                    
+                    for (auto it = input_param_buffer_tmp.begin(); it != input_param_buffer_tmp.end(); ++it) {
+                        //find it->first in change_var and check it->second, if there is no it->first in change_var, set input_param_buffer
+                        bool in_change_var = true;
+                        // for (auto it2 = change_var.begin(); it2 != change_var.end(); ++it2) {
+                        //     if (VarEqual(it->first, it2->first)) {
+                        //         std::cout << "change_var: " << it2->first << " " << it2->second << std::endl;
+                        //         if (it2->second) {
+                        //             in_change_var = true;
+                        //         }
+                        //         else{
+                        //             in_change_var = false;
+                        //         }
+                        //         break;
+                        //     }
+                        // }
+                        if (in_change_var) {
+                            std::cout << "input_param_buffer_tmp: " << it->first << " " << it->second << std::endl;
+                            input_param_buffer.Set(it->first, it->second);
+                        }  
+                        input_buffer.push_back(it->second->data);
+                      
+                    }
+
+                    for(auto it = input_param_tmp.begin(); it != input_param_tmp.end(); ++it){
+                        input_params.push_back(it->second);
+                    }
+                    //add attr to function
+                    tvm::tir::PrimFunc func(input_params, body, tvm::VoidType(), input_param_buffer);
+                    std::cout << func << std::endl;
+                    //print ReductionInitStmt
+                    for (auto it = ReductionInitStmt.begin(); it != ReductionInitStmt.end(); ++it) {
+                        std::cout << "ReductionInitStmt: " << std::endl;
+                        std::cout << it->first << std::endl;
+                        std::cout << it->second << std::endl;
+                    }
+                   
+                   if (!ReductionInitStmt.empty()) {
+                        //add ReductionInitStmt to function
+                          auto updated_body = BlockInitMutator(ReductionInitStmt,ReductionAxisMap,ReductionMetaData)(func->body);
+                          func = tvm::tir::PrimFunc(func->params, updated_body, func->ret_type, func->buffer_map, func->attrs);
+                    }
+              
+                  
+                    // print input_param_buffer
+                    SaveInputParamsToFile(input_params, input_param_buffer, VarTypeMap, MainFilePath + "_tvm_prim_func_params.txt");
+                    
+                    tvm::Array<tvm::String> private_var_list;
+                    //iterate over PrivateVarList
+                    for (auto it = PrivateVarList.begin(); it != PrivateVarList.end(); ++it) {
+                        std::cout << "PrivateVarList: " << *it << std::endl;
+                        private_var_list.push_back(tvm::String(*it));
+                    }
+
+                    func = tvm::WithAttr(func, "global_symbol", tvm::String("main"+std::to_string(EmitAutotuneOMPParallelDirectiveCallCount)));
+                    func = tvm::WithAttr(func, "private", private_var_list);
+                    func = tvm::WithAttr(func, "tir.noalias", tvm::Bool(true));
+                    
+                    std::cout << func << std::endl;
+                    auto* root_block = func->body.as<tvm::tir::BlockNode>();
+                    if (!func->body.as<tvm::tir::BlockNode>()) {
+                        llvm::errs() << "body is not a block\n";
+                        // Wrap the body into a Block if it's not already a Block
+                        tvm::tir::Block block = tvm::tir::Block(
+                            /* iter_vars */ {},
+                            /* reads */ {},
+                            /* writes */ {},
+                            /* name_hint */ tvm::String("root"),
+                            /* body */ func->body,
+                            /* init */ tvm::runtime::Optional<tvm::tir::Stmt>(nullptr),
+                            /* alloc_buffers */ alloc_buffers_array,
+                            /* match_buffers */ {},
+                            /* annotations */ {}
+                        );
+                        
+                        
+                        tvm::tir::BlockRealize block_realize = tvm::tir::BlockRealize(
+                            {}, tvm::tir::const_true(), block);
+                        tvm::tir::PrimFunc func_with_block(func->params, block_realize, func->ret_type, func->buffer_map);
+                        func_with_block = tvm::WithAttr(func_with_block, "global_symbol", tvm::String("main"+std::to_string(EmitAutotuneOMPParallelDirectiveCallCount)));
+                        func_with_block = tvm::WithAttr(func_with_block, "private", private_var_list);
+                        func_with_block = tvm::WithAttr(func_with_block, "tir.noalias", tvm::Bool(true));
+                        
+                        return func_with_block;
+                    }
+        
+                    
+                }
+                // else{
+                    // Visit_Expr(Child);
+                // }
+                // return tvm::tir::Stmt();
+            }
+        }
+        // return tvm::tir::Stmt();
+    }
+    
+
+    
+    void processIndexVariable(const Stmt *S) {
+        if (S) {
+            S->dumpColor();
+            for (const Stmt *Child : S->children()) {
+                if (const Stmt *Child = dyn_cast<Stmt>(S)) {
+                    Visit_Stmt_for_index(Child);
+                    break;
+                }
+                
+            }
+        }
+    }
+
+    tvm::tir::Buffer CreateNestedBuffer(clang::QualType qualType, const std::string& varName, std::vector<tvm::PrimExpr> shape) {
+        if (qualType->isPointerType()) {
+            // Pointee type을 분석하여 다음 차원의 shape를 준비합니다.
+            clang::QualType pointeeType = qualType->getPointeeType();
+            tvm::DataType dtype = GetDataType(pointeeType);
+
+            if (pointeeType->isPointerType()) {
+                // 다음 포인터 차원에 대한 변수와 shape 추가
+                std::string newVarName = varName + "_ptr";
+                tvm::tir::Var newDimVar("size_" + newVarName, tvm::DataType::Int(32));
+                std::vector<tvm::PrimExpr> newShape = shape;
+                newShape.push_back(newDimVar);
+
+                // 재귀 호출로 내부 버퍼 생성
+                return CreateNestedBuffer(pointeeType, newVarName, newShape);
+            } else {
+                // 최종 데이터 타입에 도달했을 때 버퍼 생성
+                return tvm::tir::decl_buffer(shape, dtype, varName);
+            }
+        } else {
+            throw std::runtime_error("Expected a pointer type for buffer creation.");
+        }
+    }
+    // void CreateNestedBuffer(clang::QualType qualType, const std::string& varName, std::vector<tvm::PrimExpr> initialShape) {
+    //     if (qualType->isPointerType()) {
+    //         clang::QualType pointeeType = qualType->getPointeeType();
+    //         tvm::DataType dtype = GetDataType(pointeeType);
+
+    //         // 현재 레벨의 버퍼 생성
+    //         tvm::tir::Buffer buffer = tvm::tir::decl_buffer(initialShape, dtype, varName);
+    //         tvm::tir::Var var(varName, tvm::DataType::Handle());
+    //         input_param_tmp[varName] = var;
+    //         input_param_buffer_tmp[var] = buffer;
+    //         BufferMap[varName] = buffer;
+
+    //         if (pointeeType->isPointerType()) {
+    //             // 다음 차원의 shape 준비
+    //             std::string newVarName = varName + "_ptr";
+    //             tvm::tir::Var newDimVar("size_" + newVarName, tvm::DataType::Int(32));
+    //             std::vector<tvm::PrimExpr> newShape = {newDimVar};  // 다음 버퍼의 차원은 이 버퍼를 인덱싱하는 데 사용됩니다.
+
+    //             // 하위 버퍼 생성
+    //             CreateNestedBuffer(pointeeType, newVarName, newShape);
+
+    //             // 부모 버퍼에서 하위 버퍼를 참조하는 연결 메커니즘 추가
+    //             // 예를 들어, A[i] 접근 시 B 배열을 반환하도록 로직 구성 필요
+    //         }
+    //     } else {
+    //         throw std::runtime_error("Expected a pointer type for buffer creation.");
+    //     }
+    // }
+
+
+
+    bool AreShapesEqual(const std::vector<tvm::PrimExpr>& shape1, const std::vector<tvm::PrimExpr>& shape2) {
+        if (shape1.size() != shape2.size()) {
+            return false;
+        }
+
+        tvm::StructuralEqual structural_equal;
+        for (size_t i = 0; i < shape1.size(); ++i) {
+            if (!structural_equal(shape1[i], shape2[i])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    void processVariable(const clang::VarDecl *varDecl, std::map<std::string,std::vector<tvm::PrimExpr>> VarSizeMap, std::map<std::string, std::string> ReductionVariables, std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> ReductionAxis,    std::map<std::string, std::vector<std::pair<clang::ValueDecl*,clang::QualType>>> SoA_Member) {
+        ShapeMap = VarSizeMap;
+        ReductionMap = ReductionVariables;
+        ReductionAxisMap = ReductionAxis;
+
+        if (ReductionMap.empty()) {
+            std::cout << "there is no reduction" << std::endl;
+            ReductionMap["there is no reduction"] = "";
+            // std::exit(EXIT_FAILURE);
+        }
+        std::string varName = varDecl->getNameAsString();
+        std::cout << "var: " << varName << std::endl; 
+        clang::QualType qualType = varDecl->getType();
+        std::vector<tvm::PrimExpr> user_provided_shape; 
+        if (VarSizeMap.find(varName) != VarSizeMap.end()) {
+            user_provided_shape = VarSizeMap[varName];
+        }
+        VarTypeMap[varName] = qualType;
+
+        if (const clang::DecayedType* decayedType = dyn_cast<clang::DecayedType>(qualType.getTypePtr())) {
+            // 원본 배열 타입 얻기
+            clang::QualType originalArrayType = decayedType->getOriginalType();
+            
+            originalArrayType.dump();
+            //raise error
+            // llvm::errs() << "Error: Unsupported array type\n";
+            // 배열의 최종 원소 타입 추출
+            clang::QualType elementType = originalArrayType;
+            while (const clang::ArrayType* arrayType = dyn_cast<clang::ArrayType>(elementType.getTypePtr())) {
+                elementType = arrayType->getElementType();
+            }
+
+            // 배열의 모양(shape) 추출          
+            std::vector<tvm::PrimExpr> shape = GetShape(originalArrayType);
+            if (!user_provided_shape.empty() && !AreShapesEqual(shape, user_provided_shape)) {
+                llvm::errs() << "Error: User-provided shape does not match the actual shape of the array\n";
+                std::exit(EXIT_FAILURE);;
+            }
+            // 최종 원소의 데이터 타입 얻기
+            tvm::DataType dtype = GetDataType(elementType);
+            
+            std::cout << "var: " << varName << " dtype: " << dtype << std::endl;
+
+            // 버퍼 선언
+            tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+            // input_params.push_back(buffer->data);
+            tvm::tir::Var var(varName,tvm::DataType::Handle());
+
+            // input_param_tmp[varName] = buffer->data;
+            input_param_tmp[varName] = var;
+            input_param_buffer_tmp[var] = buffer;
+            BufferMap[varName] = buffer;
+        }
+        else if (qualType->isArrayType()) {
+            std::vector<tvm::PrimExpr> shape = GetShape(qualType);
+            if (!AreShapesEqual(shape, user_provided_shape)) {
+                llvm::errs() << "Error: User-provided shape does not match the actual shape of the array\n";
+                std::exit(EXIT_FAILURE);
+            }
+            auto elementType = clang::QualType(qualType->getArrayElementTypeNoTypeQual(), 0);
+
+            while (elementType->isArrayType()) {
+                elementType = clang::QualType(elementType->getArrayElementTypeNoTypeQual(),0);  // 배열의 내부 요소 타입 추출
+            }
+
+            tvm::DataType dtype = GetDataType(elementType);
+            tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+            // input_params.push_back(buffer->data);
+            tvm::tir::Var var(varName,tvm::DataType::Handle());
+            input_param_tmp[varName] = var;
+            input_param_buffer_tmp[var] = buffer;
+
+            // input_param_tmp[varName] = buffer->data;
+            // input_param_buffer_tmp[buffer->data] = buffer;
+            BufferMap[varName] = buffer;
+        } 
+        // else if (qualType->isPointerType()) {
+        //     std::vector<tvm::PrimExpr> shape = GetShape(qualType);
+            
+        //     // shape가 비어 있으면 'Any' 타입을 사용
+        //     if (shape.empty()) {
+        //         tvm::tir::Var m("m", tvm::DataType::Int(32));
+        //         shape.push_back(m);
+        //         // shape.push_back(tvm::tir::Any());
+        //     }
+
+        //     clang::QualType pointeeType = qualType->getPointeeType();
+            
+      
+        //     // 이중 포인터 처리
+        //     if (pointeeType->isPointerType()) {
+        //         tvm::tir::Var m("m", tvm::DataType::Int(32));
+        //         tvm::tir::Var n("n", tvm::DataType::Int(32));
+
+        //         // std::vector<tvm::PrimExpr> doublePointerShape = {tvm::tir::Any(), tvm::tir::Any()};
+        //         std::vector<tvm::PrimExpr> doublePointerShape = {m, n};
+        //         clang::QualType innerPointeeType = pointeeType->getPointeeType();
+        //         tvm::DataType dtype = GetDataType(innerPointeeType);
+                
+        //         // 이중 포인터용 버퍼 선언
+        //         tvm::tir::Buffer buffer = tvm::tir::decl_buffer(doublePointerShape, dtype, varName);
+                
+        //         // input_param_tmp[varName] = buffer->data;
+        //         // input_param_buffer_tmp[buffer->data] = buffer;
+        //         tvm::tir::Var var(varName,tvm::DataType::Handle());
+        //         input_param_tmp[varName] = var;
+        //         input_param_buffer_tmp[var] = buffer;
+        //         BufferMap[varName] = buffer;
+        //     } 
+        //     // 단일 포인터 처리
+        //     else {
+        //         tvm::DataType dtype = GetDataType(pointeeType);
+        //         tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, varName);
+                
+        //         // input_param_tmp[varName] = buffer->data;
+        //         // input_param_buffer_tmp[buffer->data] = buffer;
+        //         tvm::tir::Var var(varName,tvm::DataType::Handle());
+        //         input_param_tmp[varName] = var;
+        //         input_param_buffer_tmp[var] = buffer;
+        //         BufferMap[varName] = buffer;
+        //     }
+        // }
+
+        else if (qualType->isPointerType()) {
+            if (user_provided_shape.empty()) {
+                // 포인터 변수의 경우, shape가 비어 있으면 동적 크기로 처리
+                std::vector<tvm::PrimExpr> initialShape; // 초기 shape 설정
+                tvm::tir::Var initialSizeVar("size_" + varName, tvm::DataType::Int(32));
+                initialShape.push_back(initialSizeVar);
+
+                // 첫 번째 포인터 처리를 시작으로 버퍼 생성
+                tvm::tir::Buffer buffer = CreateNestedBuffer(qualType, varName, initialShape);
+
+                // 생성된 버퍼와 관련 변수를 저장
+                tvm::tir::Var var(varName, tvm::DataType::Handle());
+                input_param_tmp[varName] = var;
+                input_param_buffer_tmp[var] = buffer;
+                BufferMap[varName] = buffer;
+            }
+            else {
+                // 사용자가 제공한 shape를 사용하여 버퍼 생성
+                //element type 추출
+                clang::QualType elementType = qualType->getPointeeType();
+                tvm::DataType dtype = GetDataType(elementType);
+                tvm::tir::Buffer buffer = tvm::tir::decl_buffer(user_provided_shape, dtype, varName);
+                // input_params.push_back(buffer->data);
+                tvm::tir::Var var(varName,tvm::DataType::Handle());
+                input_param_tmp[varName] = var;
+                input_param_buffer_tmp[var] = buffer;
+
+                // input_param_tmp[varName] = buffer->data;
+                // input_param_buffer_tmp[buffer->data] = buffer;
+                BufferMap[varName] = buffer;
+            }
+        } else if (qualType->isStructureType()) {
+
+              for (int i = 0; i < SoA_Member[varName].size(); i++) {
+                  // 멤버 이름 생성 (구조체 변수명 + 필드명)
+                  std::string memberName = varName + "." + SoA_Member[varName][i].first->getNameAsString();
+                  std::cout << "memberName: " << memberName << std::endl;
+                  clang::QualType memberType =SoA_Member[varName][i].first->getType();
+                  clang::QualType elementType = SoA_Member[varName][i].second;
+                  // 멤버 변수 처리 (배열, 구조체, 기타 타입)
+                  if (memberType->isArrayType()) {
+                      // 배열 멤버 처리
+                      std::vector<tvm::PrimExpr> shape = GetShape(elementType);
+
+                      tvm::DataType dtype = GetDataType(clang::QualType(memberType->getArrayElementTypeNoTypeQual(), 0));
+                      
+                      tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, memberName);
+
+                      tvm::tir::Var var(memberName, tvm::DataType::Handle());
+                      
+                      input_param_tmp[memberName] = var;
+                      input_param_buffer_tmp[var] = buffer;
+                      BufferMap[memberName] = buffer;
+
+                  } else if (memberType->isPointerType()) { 
+                      std::vector<tvm::PrimExpr> shape = GetShape(elementType);
+
+                      tvm::DataType dtype = GetDataType(memberType);
+                      
+                      tvm::tir::Buffer buffer = tvm::tir::decl_buffer(shape, dtype, memberName);
+
+                      tvm::tir::Var var(memberName, tvm::DataType::Handle());
+                      
+                      input_param_tmp[memberName] = var;
+                      input_param_buffer_tmp[var] = buffer;
+                      BufferMap[memberName] = buffer;
+                  }
+                  else {
+                      // 기타 멤버 처리
+                      tvm::DataType dtype = GetDataType(memberType);
+                      tvm::tir::Buffer buffer = tvm::tir::decl_buffer({1}, dtype, memberName);
+                      tvm::tir::Var var(memberName, tvm::DataType::Handle());   
+                      input_param_tmp[memberName] = var;
+                      input_param_buffer_tmp[var] = buffer;
+                      BufferMap[memberName] = buffer;
+                  }
+              }  
+      }
+        else {
+          tvm::DataType dtype = GetDataType(qualType);
+
+          // 변수의 데이터 타입이 스칼라(`int` 또는 `float`)인 경우 처리
+          // 길이 1의 버퍼 생성
+          tvm::Array<tvm::PrimExpr> shape = {1};
+         
+      
+          tvm::tir::Var var(varName,dtype);
+
+          // 함수의 입력 파라미터에 추가
+          // input_params.push_back(var);
+          input_param_tmp[varName] = var;
+
+          // `input_param_buffer`에 매핑
+          tvm::tir::Buffer buffer = tvm::tir::decl_buffer(
+              shape,                         // 버퍼의 shape (길이 1)
+              dtype,                         // 데이터 타입 (int 또는 float)
+              varName
+          );
+          input_param_buffer_tmp[var] = buffer;
+          change_var[var] = false;
+          
+
+          // `BufferMap` 또는 `BufferMap`에 버퍼 저장
+          BufferMap[varName] = buffer;
+      }      
+    }
+    struct VarCompare {
+        bool operator()(const tvm::tir::Var& a, const tvm::tir::Var& b) const {
+            // tvm::runtime::ObjectRef의 operator<를 사용하여 비교
+            const tvm::runtime::ObjectRef& a_ref = static_cast<const tvm::runtime::ObjectRef&>(a);
+            const tvm::runtime::ObjectRef& b_ref = static_cast<const tvm::runtime::ObjectRef&>(b);
+            return a_ref < b_ref;
+        }
+    };
+    bool VarEqual(const tvm::tir::Var& a, const tvm::tir::Var& b) {
+        return a.operator->() == b.operator->();
+    }
+    // 추가적으로 필요한 메서드 구현
+    std::map<std::string, tvm::tir::Buffer> BufferMap;
+
+    std::map<std::string, tvm::tir::Var> IndexVarMap;
+    std::map<std::string, tvm::tir::Var> IndexVar_OffsetMap;
+    // original type
+    std::map<std::string, clang::QualType> VarTypeMap;
+
+    std::map<tvm::tir::Var, tvm::tir::Buffer, VarCompare> input_param_buffer_tmp;
+    std::map<std::string, tvm::tir::Var> input_param_tmp;
+    std::map<tvm::tir::Var, bool, VarCompare> change_var;
+    std::vector<tvm::tir::Stmt> alloc_stmts;
+    tvm::Array<tvm::tir::Buffer> alloc_buffers_array;
+    std::vector<std::string> declared_vars;
+
+    
+    tvm::runtime::Map<tvm::tir::Var, tvm::tir::Buffer> input_param_buffer = {};
+    tvm::runtime::Array<tvm::tir::Var> input_params = {};
+    tvm::runtime::Array<tvm::tir::Var> input_buffer = {};
+    
+    std::map<std::string,std::vector<tvm::PrimExpr>> ShapeMap;
+    std::map<std::string, std::string> ReductionMap;
+    std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> ReductionAxisMap;
+    std::map<std::string, std::pair<tvm::tir::Var ,tvm::Range>> ReductionMetaData;
+    
+    std::map<std::string, std::vector<int>> ReductionInitLoc;
+    std::map<std::string, tvm::tir::Stmt> ReductionInitStmt;
+    
+    std::string is_reduction_loop = "";
+    std::string current_loop_index = "";
+    std::map<int,std::vector<tvm::tir::MatchBufferRegion>> PointerInitMap;
+    std::vector<std::string> NestedForloopIndex;
+    int block_name_count = 0;
+    std::map<std::string, std::pair<int,int>> index_name_count;
+
+    int for_count = 0;
+  private:
+
+    // 데이터 타입 추출
+    tvm::DataType GetDataType(const clang::QualType &qualType) {
+        if (qualType->isIntegerType()) {
+          return tvm::DataType::Int(32);
+            // return qualType->isSignedIntegerType() ? tvm::DataType::Int(32) : tvm::DataType::UInt(32);
+        } else if (qualType->isDoubleType()) {
+            return tvm::DataType::Float(64);
+        } else if (qualType->isFloatingType()) {
+            return tvm::DataType::Float(32);
+        } else if (qualType->isPointerType()) {
+            clang::QualType pointeeType = qualType->getPointeeType();
+            return GetDataType(pointeeType);
+        } else if (qualType->isBooleanType()) {
+            return tvm::DataType::Bool();
+        } else if (qualType->isArrayType()) {
+            const clang::Type *type = qualType.getTypePtr(); // Get the raw Type pointer
+            if (const clang::ArrayType *arrayType = llvm::dyn_cast<clang::ArrayType>(type)) {
+                // Get the element type of the array
+                clang::QualType elementType = arrayType->getElementType();
+                // Recursively call GetDataType to determine the data type of the element
+                return GetDataType(elementType);
+            } else {
+                throw std::runtime_error("Failed to cast Type to ArrayType.");
+            }
+        }else if (qualType->isConstantArrayType()) {
+            const clang::Type *type = qualType.getTypePtr();
+            if (const clang::ConstantArrayType *constArrayType = llvm::dyn_cast<clang::ConstantArrayType>(type)) {
+                // Get the element type of the constant array
+                clang::QualType elementType = constArrayType->getElementType();
+                return GetDataType(elementType);
+            } else {
+                throw std::runtime_error("Failed to cast Type to ConstantArrayType.");
+            }
+        } else {
+            throw std::runtime_error("Unhandled QualType.");
+        }
+    }
+
+    // 차원 정보 추출
+    std::vector<tvm::PrimExpr> GetShape(const clang::QualType &qualType) {
+        std::vector<tvm::PrimExpr> shape;
+        const clang::ArrayType* arrayType = qualType->getAsArrayTypeUnsafe();
+        while (arrayType) {
+            auto size = static_cast<const clang::ConstantArrayType*>(arrayType)->getSize().getZExtValue();
+            shape.push_back(tvm::IntImm(tvm::DataType::Int(32), size));
+            arrayType = arrayType->getElementType()->getAsArrayTypeUnsafe();
+        }
+        return shape;
+    }
+};
+
+
+void LowerPrimFunc(tvm::tir::PrimFunc& func) {
+    // 1. PrimFunc를 IRModule로 변환
+    tvm::IRModule mod = tvm::IRModule::FromExpr(func);
+
+    // 2. Lowering 과정에서 사용되는 Pass 리스트 생성
+    tvm::Array<tvm::transform::Pass> passes = {
+        // tvm::tir::transform::InjectPrefetch(),    // 메모리 접근 최적화
+        // tvm::tir::transform::StorageFlatten(64, tvm::runtime::String("global")), // 메모리 평탄화
+        // tvm::tir::transform::LowerThreadAllreduce(), // AllReduce 최적화
+        // tvm::tir::transform::PerfectlyNestedLoops(), // 중첩 루프 최적화
+        // tvm::tir::transform::ResolveWAR(),
+        tvm::tir::transform::Simplify(),          // 코드 단순화
+        // tvm::tir::transform::LoopPartition(),     // 루프 분할
+        // tvm::tir::transform::LowerIntrin(),       // Intrinsics 변환
+        // tvm::tir::transform::InstrumentBoundCheckers(), // 경계 검사
+    };
+
+    // 3. Sequential을 통해 Pass들을 적용
+    tvm::transform::Sequential seq(passes);
+    mod = seq(mod);  // IRModule에 Pass 적용
+
+    // 4. 변환된 PrimFunc 추출
+    func = tvm::Downcast<tvm::tir::PrimFunc>(mod->Lookup("main"+std::to_string(EmitAutotuneOMPParallelDirectiveCallCount)));
+
+    // 최적화된 PrimFunc 출력
+    std::cout << "Optimized PrimFunc:\n";
+    std::cout << func << std::endl;
+}
+
+
+
+void processCapturedStmt(const CapturedStmt *CS, std::string MainFilePath, std::map<std::string,std::vector<tvm::PrimExpr>> VarSizeMap, std::map<std::string, std::string> ReductionVariables, std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> ReductionAxis,    std::map<std::string, std::vector<std::pair<clang::ValueDecl*,clang::QualType>>> SoA_Member, std::vector<std::string> PrivateVarList) {
+    TIRGeneratingVisitor Visitor;
+    llvm::errs() << "CapturedStmt\n";
+    for (auto &Capture : CS->captures()) {
+        if (Capture.capturesVariable()) {
+            const clang::VarDecl *capturedVar = Capture.getCapturedVar();
+            //print capturedVar
+            llvm::errs() << "capturedVar: " << capturedVar->getNameAsString() << "\n";
+            Visitor.processVariable(capturedVar, VarSizeMap, ReductionVariables, ReductionAxis, SoA_Member);
+        }
+    }
+    llvm ::errs() << "finish processVariable\n";
+    Visitor.processIndexVariable(CS->getCapturedStmt());
+
+    llvm::errs() << "finish processIndexVariable\n";
+  
+
+    size_t pos = MainFilePath.find_last_of('/');
+    std::string directory = (pos != std::string::npos) ? MainFilePath.substr(0, pos) : MainFilePath; 
+
+    tvm::tir::PrimFunc func = Visitor.VisitChild(CS->getCapturedStmt(), MainFilePath, PrivateVarList);
+
+    LowerPrimFunc(func);
+
+    std::ostringstream oss;
+    oss << func;
+    std::string func_str = oss.str();
+
+    // T.reads와 T.writes 패턴을 삭제
+    std::istringstream input_stream(func_str);
+    std::ostringstream output_stream;
+    std::string line;
+
+    while (std::getline(input_stream, line)) {
+        // T.read 또는 T.write 키워드를 포함한 줄 삭제
+        if (line.find("T.reads") == std::string::npos && line.find("T.writes") == std::string::npos) {
+            output_stream << line << "\n";  // 필터링된 줄만 출력 스트림에 추가
+        }
+    }
+
+    // 결과 출력
+    std::string modified_func_str = output_stream.str();
+    std::cout << modified_func_str << std::endl;
+
+
+    llvm ::errs() << "finish VisitChild\n";
+    // std::string library_path = MainFilePath + "_preprocess_tvm.so";
+    std::string tir_script_path = MainFilePath + "_tvm_prim_func.txt";
+    // std::string output_so_path = directory + "_tvm_prim_func.so";
+    llvm ::errs() << "finish VisitChild\n";
+    std::ofstream outFile;
+    if (EmitAutotuneOMPParallelDirectiveCallCount == 0) {
+        outFile.open(tir_script_path, std::ios::out); // 새로 생성 (기존 내용 덮어쓰기)
+        if (outFile.is_open()) {
+            outFile << modified_func_str;
+            std::cout << "PrimFunc saved to prim_func.txt (new file created)" << std::endl;
+        } else {
+            std::cerr << "Error: Could not open file for writing." << std::endl;
+            return;
+        }
+    } else {
+        outFile.open(tir_script_path, std::ios::app); // 이어서 작성
+        if (outFile.is_open()) {
+            outFile << modified_func_str;
+            std::cout << "PrimFunc appended to prim_func.txt" << std::endl;
+        } else {
+            std::cerr << "Error: Could not open file for appending." << std::endl;
+            return;
+        }
+    }
+
+    EmitAutotuneOMPParallelDirectiveCallCount++;
+    
+    // std::string command = "python /root/llvm-project/TIR_to_so.py --library_path " + library_path + " --tir_script_path " + tir_script_path + " --output_so_path " + output_so_path;
+    // llvm::errs() << "command: " << command << "\n"; 
+    // system(command.c_str());
+  
+    
+    // llvmir =tirtollvm(func)
+
+    // Visitor.VisitReturnStmt(const_cast<CapturedStmt *>(CS));
+    // Visitor.TraverseStmt(const_cast<CapturedStmt *>(CS));
+    // Visitor.visitAllchildStmt(Visitor.root);
+    // // PrintCapturedStmt(CS);
+    // Visitor.printAllForStmts(Visitor.root);
+    // bool found = false;
+    // traverseAndPrintSingleStmt(CS->getCapturedStmt(), found);
+
+    // tvm::tir::PrimFunc result;
+    // bool isForStmt = false;
+
+    // std::vector<std::vector<std::string>> matrix;
+    // traverseAndConvertstruct(CS->getCapturedStmt(), 0, 0, -1, matrix);
+    // printMatrixHierarchically(matrix, 0, -1);
+    // // tvm::tir::Stmt tir_stmt = CreateTIRStmtFromMatrix(matrix, 0, -1);
+
+    // // Output the TIR statement (for debugging purposes)
+    // // std::cout << tir_stmt << std::endl;
+    // tvm::tir::PrimFunc result = CreateMainFunc() ;
+    // std::cout << result << std::endl;
+
+    // // if (found) {
+    // //     // Print the TIR
+    // //     std::cout << result << std::endl;
+    // // }
+}
+
+
 llvm::Function *
 CodeGenFunction::GenerateOpenMPCapturedStmtFunction(const CapturedStmt &S,
                                                     SourceLocation Loc) {
@@ -651,6 +4771,8 @@ CodeGenFunction::GenerateOpenMPCapturedStmtFunction(const CapturedStmt &S,
                      Out.str(), Loc);
   llvm::Function *F = emitOutlinedFunctionPrologue(*this, Args, LocalAddrs,
                                                    VLASizes, CXXThisValue, FO);
+  // F->print(llvm::errs());
+  // CD->dumpColor();
   CodeGenFunction::OMPPrivateScope LocalScope(*this);
   for (const auto &LocalAddrPair : LocalAddrs) {
     if (LocalAddrPair.second.first) {
@@ -662,7 +4784,10 @@ CodeGenFunction::GenerateOpenMPCapturedStmtFunction(const CapturedStmt &S,
   for (const auto &VLASizePair : VLASizes)
     VLASizeMap[VLASizePair.second.first] = VLASizePair.second.second;
   PGO.assignRegionCounters(GlobalDecl(CD), F);
+  // F->print(llvm::errs());
+  //juseong_checkpoint
   CapturedStmtInfo->EmitBody(*this, CD->getBody());
+  // F->print(llvm::errs());
   (void)LocalScope.ForceCleanup();
   FinishFunction(CD->getBodyRBrace());
   if (!NeedWrapperFunction)
@@ -711,6 +4836,142 @@ CodeGenFunction::GenerateOpenMPCapturedStmtFunction(const CapturedStmt &S,
   return WrapperF;
 }
 
+
+llvm::Function *
+CodeGenFunction::GenerateOpenMPCapturedStmtFunctionAutotune(const CapturedStmt &S,
+                                                    SourceLocation Loc) {
+  assert(
+      CapturedStmtInfo &&
+      "CapturedStmtInfo should be set when generating the captured function");
+  // CapturedStmtInfo가 설정되어 있는지 확인 (설정되지 않았다면 에러 메시지 출력)
+
+  const CapturedDecl *CD = S.getCapturedDecl();
+  // CapturedDecl 객체를 가져옴
+
+  // Build the argument list.
+  bool NeedWrapperFunction =
+      getDebugInfo() && CGM.getCodeGenOpts().hasReducedDebugInfo();
+  // 디버그 정보가 필요하고, 간소화된 디버그 정보를 사용해야 하는 경우 Wrapper 함수가 필요
+
+  FunctionArgList Args;
+  llvm::MapVector<const Decl *, std::pair<const VarDecl *, Address>> LocalAddrs;
+  llvm::DenseMap<const Decl *, std::pair<const Expr *, llvm::Value *>> VLASizes;
+  // 함수 인자 리스트, 지역 변수 주소 맵, 가변 길이 배열 크기 맵 초기화
+
+  SmallString<256> Buffer;
+  llvm::raw_svector_ostream Out(Buffer);
+  Out << CapturedStmtInfo->getHelperName();
+  // Helper 함수 이름을 버퍼에 출력
+
+  if (NeedWrapperFunction)
+    Out << "_debug__";
+  // 디버그 정보가 필요하면 이름에 "_debug__" 추가
+
+  FunctionOptions FO(&S, !NeedWrapperFunction, /*RegisterCastedArgsOnly=*/false,
+                     Out.str(), Loc);
+  // FunctionOptions 객체 생성
+
+  llvm::Function *F = emitOutlinedFunctionPrologue(*this, Args, LocalAddrs,
+                                                   VLASizes, CXXThisValue, FO);
+  // 주 함수의 프로로그 생성 및 함수 객체 반환
+
+  // llvm::errs() << "Generated function:\n";
+  // F->print(llvm::errs());
+  // 생성된 함수 디버그 출력
+
+  CodeGenFunction::OMPPrivateScope LocalScope(*this);
+  for (const auto &LocalAddrPair : LocalAddrs) {
+    if (LocalAddrPair.second.first) {
+      LocalScope.addPrivate(LocalAddrPair.second.first,
+                            LocalAddrPair.second.second);
+    }
+  }
+  // 지역 변수 주소들을 OMPPrivateScope에 추가
+
+  (void)LocalScope.Privatize();
+  for (const auto &VLASizePair : VLASizes)
+    VLASizeMap[VLASizePair.second.first] = VLASizePair.second.second;
+  // 가변 길이 배열 크기들을 VLASizeMap에 추가
+
+  PGO.assignRegionCounters(GlobalDecl(CD), F);
+  // PGO(Program Global Optimizer)에서 지역 카운터 할당
+
+
+
+  CapturedStmtInfo->EmitBody(*this, CD->getBody());
+  // 캡처된 구문의 본문을 생성
+  llvm::errs() << CD->getBody();
+
+  // llvm::errs() << "Generated function:\n";
+  // F->print(llvm::errs());
+  
+  (void)LocalScope.ForceCleanup();
+  FinishFunction(CD->getBodyRBrace());
+  // 함수 종료 처리 및 클린업
+
+
+  if (!NeedWrapperFunction){
+    // llvm::errs() << "Generated function:\n";
+    // F->print(llvm::errs());
+    return F;
+  }
+  // Wrapper 함수가 필요하지 않다면 생성된 함수 반환
+
+  FunctionOptions WrapperFO(&S, /*UIntPtrCastRequired=*/true,
+                            /*RegisterCastedArgsOnly=*/true,
+                            CapturedStmtInfo->getHelperName(), Loc);
+  // Wrapper 함수 옵션 설정
+
+  CodeGenFunction WrapperCGF(CGM, /*suppressNewContext=*/true);
+  WrapperCGF.CapturedStmtInfo = CapturedStmtInfo;
+  // Wrapper 함수 CodeGenFunction 객체 생성 및 초기화
+
+  Args.clear();
+  LocalAddrs.clear();
+  VLASizes.clear();
+  // 인자 리스트 및 맵 초기화
+
+  llvm::Function *WrapperF =
+      emitOutlinedFunctionPrologue(WrapperCGF, Args, LocalAddrs, VLASizes,
+                                   WrapperCGF.CXXThisValue, WrapperFO);
+  // Wrapper 함수의 프로로그 생성 및 함수 객체 반환
+
+  llvm::SmallVector<llvm::Value *, 4> CallArgs;
+  auto *PI = F->arg_begin();
+  for (const auto *Arg : Args) {
+    llvm::Value *CallArg;
+    auto I = LocalAddrs.find(Arg);
+    if (I != LocalAddrs.end()) {
+      LValue LV = WrapperCGF.MakeAddrLValue(
+          I->second.second,
+          I->second.first ? I->second.first->getType() : Arg->getType(),
+          AlignmentSource::Decl);
+      if (LV.getType()->isAnyComplexType())
+        LV.setAddress(LV.getAddress().withElementType(PI->getType()));
+      CallArg = WrapperCGF.EmitLoadOfScalar(LV, S.getBeginLoc());
+    } else {
+      auto EI = VLASizes.find(Arg);
+      if (EI != VLASizes.end()) {
+        CallArg = EI->second.second;
+      } else {
+        LValue LV =
+            WrapperCGF.MakeAddrLValue(WrapperCGF.GetAddrOfLocalVar(Arg),
+                                      Arg->getType(), AlignmentSource::Decl);
+        CallArg = WrapperCGF.EmitLoadOfScalar(LV, S.getBeginLoc());
+      }
+    }
+    CallArgs.emplace_back(WrapperCGF.EmitFromMemory(CallArg, Arg->getType()));
+    ++PI;
+  }
+  // Wrapper 함수의 인자 리스트를 설정하고, 원래 함수 호출을 위한 인자들 준비
+
+  CGM.getOpenMPRuntime().emitOutlinedFunctionCall(WrapperCGF, Loc, F, CallArgs);
+  // OpenMP 런타임에서 Wrapper 함수로 원래 함수 호출
+
+  WrapperCGF.FinishFunction();
+  return WrapperF;
+  // Wrapper 함수 종료 처리 및 반환
+}
 //===----------------------------------------------------------------------===//
 //                              OpenMP Directive Emission
 //===----------------------------------------------------------------------===//
@@ -1326,6 +5587,12 @@ void CodeGenFunction::EmitOMPReductionClauseInit(
     case OMPD_parallel_for:
       TaskRedRef = cast<OMPParallelForDirective>(D).getTaskReductionRefExpr();
       break;
+    case OMPD_autotune:
+      TaskRedRef = cast<OMPAutotuneDirective>(D).getTaskReductionRefExpr();
+      break;
+    case OMPD_autotune_for:
+      TaskRedRef = cast<OMPAutotuneForDirective>(D).getTaskReductionRefExpr();
+      break;
     case OMPD_parallel_master:
       TaskRedRef =
           cast<OMPParallelMasterDirective>(D).getTaskReductionRefExpr();
@@ -1597,6 +5864,657 @@ static void emitCommonOMPParallelDirective(
   CGF.GenerateOpenMPCapturedVars(*CS, CapturedVars);
   CGF.CGM.getOpenMPRuntime().emitParallelCall(CGF, S.getBeginLoc(), OutlinedFn,
                                               CapturedVars, IfCond, NumThreads);
+}
+class ReductionAnalyzer : public clang::RecursiveASTVisitor<ReductionAnalyzer> {
+public:
+    explicit ReductionAnalyzer(std::map<std::string, std::string> &ReductionopMap)
+        : ReductionopMap(ReductionopMap) {} 
+    std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> ReductionVarMap;
+    std::map<std::string, std::string> &ReductionopMap;
+
+    // Traverse for loops and track nested loops
+    bool TraverseForStmt(clang::ForStmt *For) {
+        if (auto *Init = For->getInit()) {
+            if (auto *DeclStmt = llvm::dyn_cast<clang::DeclStmt>(Init)) {
+                for (auto *Decl : DeclStmt->decls()) {
+                    if (auto *Var = llvm::dyn_cast<clang::VarDecl>(Decl)) {
+                        llvm::outs() << "Loop variable: " << Var->getName() << "\n";
+                        AllLoopVars.insert(Var);
+                        LoopVarStack.push_back(Var);
+                    }
+                }
+            }
+            else if (auto *BinaryOp = llvm::dyn_cast<clang::BinaryOperator>(Init)) {
+                if (auto *LHSVar = getBaseVarDecl(BinaryOp->getLHS())) {
+                    llvm::outs() << "Loop variable (BinaryOperator): " << LHSVar->getName() << "\n";
+                    AllLoopVars.insert(LHSVar);
+                    LoopVarStack.push_back(LHSVar);
+                }
+            }
+        }
+
+        // Traverse the loop body recursively
+        RecursiveASTVisitor::TraverseForStmt(For);
+
+        // After the loop body is processed, pop the loop variable
+        if (!LoopVarStack.empty()) {
+            LoopVarStack.pop_back();
+        }
+        return true;
+    }
+
+    // Visit binary operators to detect reductions
+    bool VisitBinaryOperator(clang::BinaryOperator *BinOp) {
+        if (!BinOp)
+            return true;
+
+        // Detect plain assignments (e.g., y[i] = 0;)
+        if (auto *LHS = BinOp->getLHS()) {
+            if (auto *LHSVar = getBaseVarDecl(LHS)) {
+                for (const auto *LoopVar : LoopVarStack) {
+                    if (LHSVar == LoopVar) {
+                        llvm::outs() << "Skipping BinaryOperator, LHS is in LoopVarStack: " 
+                                    << LHSVar->getName() << "\n";
+                        return true;
+                    }
+                }
+            }
+        }
+        if (BinOp->getOpcode() == clang::BO_Assign) {
+            if (isPotentialReduction(BinOp)) {
+                handleReduction(BinOp);
+            } else {
+                handleInitialization(BinOp);
+            }
+        }
+
+        // Detect compound assignments (e.g., +=, *=, etc.)
+        if (BinOp->isCompoundAssignmentOp()) {
+            handleReduction(BinOp);
+        }
+
+        return true;
+    }
+
+private:
+
+    // All loop variables encountered
+    std::set<const clang::VarDecl *> AllLoopVars;
+
+    // Stack to track nested loops
+    std::vector<const clang::VarDecl *> LoopVarStack;
+
+    // Map of loop variables to reinitialized variables
+    std::unordered_map<const clang::VarDecl*, std::set<const clang::VarDecl*>> ReinitVarsInLoop;
+
+    // Map to store reduction variables and their associated axes
+
+    // Handle initialization (e.g., y[i] = 0;)
+    void handleInitialization(clang::BinaryOperator *BinOp) {
+        if (const clang::VarDecl *LHSVar = getBaseVarDecl(BinOp->getLHS())) {
+            if (!LoopVarStack.empty()) {
+                const clang::VarDecl *CurrentLoop = LoopVarStack.back();
+                ReinitVarsInLoop[CurrentLoop].insert(LHSVar);
+                llvm::outs() << "Initialization detected: " << LHSVar->getName()
+                             << " in loop: " << CurrentLoop->getName() << "\n";
+            }
+        }
+    }
+
+    // Handle reduction operations (e.g., y[j] += A[j][i] or y[j] = y[j] + A[j][i])
+    void handleReduction(clang::BinaryOperator *BinOp) {
+        if (const clang::VarDecl *LHSVar = getBaseVarDecl(BinOp->getLHS())) {
+            // ReductionopMap에서 LHSVar의 이름으로 연관된 연산자 확인
+            auto it = ReductionopMap.find(LHSVar->getName().str());
+            if (it == ReductionopMap.end()) {
+                llvm::outs() << "[SKIP] No reduction operation found for variable: " << LHSVar->getName() << "\n";
+                return; // 해당 변수에 대한 reduction 연산이 정의되어 있지 않으면 무시
+            }
+
+            // ReductionopMap에서 정의된 연산자
+            std::string expectedOp = it->second; // 예: "+", "*", ...
+
+            // LHS에 적용된 실제 연산자를 확인
+            std::string actualOp;
+            if (BinOp->isCompoundAssignmentOp()) {
+                // 복합 연산(`+=`, `*=` 등)일 경우 기본 연산자로 변환
+                actualOp = BinOp->getOpcodeStr().str();
+                actualOp.pop_back(); // 마지막 '=' 제거 (예: `+=` → `+`)
+            } else if (BinOp->getOpcode() == clang::BO_Assign) {
+                // `=` 연산일 경우 LHS가 RHS에서 다시 참조되는지 확인
+                if (auto *InnerBinOp = llvm::dyn_cast<clang::BinaryOperator>(BinOp->getRHS())) {
+                    // InnerBinOp->getLHS(), InnerBinOp->getRHS() 둘다 binary operator인 경우
+                    if (auto *LHSBinOp = llvm::dyn_cast<clang::BinaryOperator>(InnerBinOp->getLHS())) {
+                      if (auto *RHSBinOp = llvm::dyn_cast<clang::BinaryOperator>(InnerBinOp->getRHS())) {
+                          llvm::outs() << "[SKIP] Operation mismatch for variable: " << LHSVar->getName()
+                                                << ", expected: " << expectedOp << ", actual: " << actualOp << "\n";
+                                    return;
+                      }
+                    }
+                    // RHS의 연산자가 LHSVar와 연관된지 확인
+                    if (referencesVar(InnerBinOp->getLHS(), LHSVar) || referencesVar(InnerBinOp->getRHS(), LHSVar)) {
+                        actualOp = InnerBinOp->getOpcodeStr().str(); // RHS 연산자 추출
+                    }
+                }
+            }
+
+            // 실제 연산자가 expectedOp와 일치하지 않으면 무시
+            actualOp = "operator" + actualOp;
+            if (expectedOp != actualOp) {
+                llvm::outs() << "[SKIP] Operation mismatch for variable: " << LHSVar->getName()
+                            << ", expected: " << expectedOp << ", actual: " << actualOp << "\n";
+                return;
+            }
+
+            int count = 0;
+            std::string keyname_for_axis = LHSVar->getName().str();
+            while (ReductionVarMap.find(keyname_for_axis) != ReductionVarMap.end()) {
+                keyname_for_axis = LHSVar->getName().str() +"@"+std::to_string(count);
+                count++;
+            }
+            ReductionopMap[keyname_for_axis] = it->second;
+
+            llvm::outs() << "Processing reduction for variable: " << LHSVar->getName()
+                        << ", operation: " << actualOp << "\n";
+
+            // RHS에서 loop 변수 추출
+            auto RHSLoopVars = getLoopVars(BinOp->getRHS());
+
+            // LHS에서 loop 변수 추출
+            auto LHSLoopVars = getLoopVars(BinOp->getLHS());
+            for (const auto *LoopVar : LHSLoopVars) {
+                llvm::outs() << "LHS Loop variable: " << LoopVar->getName() << "\n";
+                ReductionVarMap[keyname_for_axis].first.push_back(LoopVar->getName().str());
+            }
+
+            // Reduction axis 식별
+            for (const auto *LoopVar : RHSLoopVars) {
+                if (LHSLoopVars.find(LoopVar) == LHSLoopVars.end()) {
+                    // LHSVar가 현재 루프에서 재초기화되었는지 확인
+                    if (isReinitializedInLoop(LHSVar, LoopVar)) {
+                        llvm::outs() << "[SKIP] Reinitialized: " << LHSVar->getName()
+                                    << " in loop: " << LoopVar->getName() << "\n";
+
+                        // ReductionVarMap에 추가
+                        if (std::find(ReductionVarMap[keyname_for_axis].first.begin(),
+                                      ReductionVarMap[keyname_for_axis].first.end(),
+                                      LoopVar->getName().str()) == ReductionVarMap[keyname_for_axis].first.end()) {
+                            ReductionVarMap[keyname_for_axis].first.push_back(LoopVar->getName().str());
+                        }
+                    } else {
+                        llvm::outs() << "Reduction axis detected: " << LoopVar->getName() << "\n";
+
+                        // Reduction axis를 ReductionVarMap에 저장
+                        ReductionVarMap[keyname_for_axis].second.push_back(LoopVar->getName().str());
+                    }
+                } else {
+                    llvm::outs() << "[SKIP] Loop variable '" << LoopVar->getName()
+                                << "' is in LHS; not a reduction axis.\n";
+                    if (std::find(ReductionVarMap[keyname_for_axis].first.begin(),
+                                  ReductionVarMap[keyname_for_axis].first.end(),
+                                  LoopVar->getName().str()) == ReductionVarMap[keyname_for_axis].first.end()) {
+                        ReductionVarMap[keyname_for_axis].first.push_back(LoopVar->getName().str());
+                    }
+                }
+            }
+        }
+    }
+
+    // Check if a variable is reinitialized in the current loop
+    bool isReinitializedInLoop(const clang::VarDecl *Var, const clang::VarDecl *LoopVar) {
+        auto It = ReinitVarsInLoop.find(LoopVar);
+        if (It != ReinitVarsInLoop.end()) {
+            return It->second.find(Var) != It->second.end();
+        }
+        return false;
+    }
+
+    // Determine if the assignment is a potential reduction
+    bool isPotentialReduction(clang::BinaryOperator *BinOp) {
+        if (auto *LHSVar = getBaseVarDecl(BinOp->getLHS())) {
+            if (auto *RHSExpr = BinOp->getRHS()) {
+                // Check if the LHS variable is referenced in the RHS expression
+                return referencesVar(RHSExpr, LHSVar);
+            }
+        }
+        return false;
+    }
+
+    // Get loop variables referenced in an expression
+    std::set<const clang::VarDecl*> getLoopVars(clang::Expr *E) {
+        std::set<const clang::VarDecl*> LoopVars;
+        collectLoopVars(E, LoopVars);
+        return LoopVars;
+    }
+
+    void collectLoopVars(clang::Expr *E, std::set<const clang::VarDecl*> &LoopVars) {
+        if (!E) return;
+        E = E->IgnoreParenCasts();
+
+        if (auto *DRE = llvm::dyn_cast<clang::DeclRefExpr>(E)) {
+            const clang::VarDecl *Var = llvm::dyn_cast<clang::VarDecl>(DRE->getDecl());
+            if (Var && AllLoopVars.find(Var) != AllLoopVars.end()) {
+                std::cout << "Var: " << Var->getName().str() << std::endl;
+                LoopVars.insert(Var);
+            }
+        }
+
+        for (auto *Child : E->children()) {
+            if (auto *ChildExpr = llvm::dyn_cast<clang::Expr>(Child)) {
+                collectLoopVars(ChildExpr, LoopVars);
+            }
+        }
+    }
+
+    // Check if a variable is referenced in an expression
+    bool referencesVar(clang::Expr *E, const clang::VarDecl *Var) {
+        if (!E) return false;
+        E = E->IgnoreParenCasts();
+
+        if (auto *DRE = llvm::dyn_cast<clang::DeclRefExpr>(E)) {
+            return DRE->getDecl()->getCanonicalDecl() == Var->getCanonicalDecl();
+        }
+
+        for (auto *Child : E->children()) {
+            if (auto *ChildExpr = llvm::dyn_cast<clang::Expr>(Child)) {
+                if (referencesVar(ChildExpr, Var)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Get the base variable from LHS
+    const clang::VarDecl* getBaseVarDecl(clang::Expr *E) {
+        if (!E) return nullptr;
+
+        // Ignore parentheses and casts
+        E = E->IgnoreParenCasts();
+
+        // Check for DeclRefExpr
+        if (auto *DRE = llvm::dyn_cast<clang::DeclRefExpr>(E)) {
+            return llvm::dyn_cast<clang::VarDecl>(DRE->getDecl());
+        }
+
+        // Check for ArraySubscriptExpr and recurse on its base
+        if (auto *ASE = llvm::dyn_cast<clang::ArraySubscriptExpr>(E)) {
+            return getBaseVarDecl(ASE->getBase());
+        }
+
+        return nullptr;
+    }
+};
+
+static void emitAutotuneDirective(
+    CodeGenFunction &CGF, const OMPExecutableDirective &S,
+    OpenMPDirectiveKind InnermostKind, const RegionCodeGenTy &CodeGen,
+    const CodeGenBoundParametersTy &CodeGenBoundParameters) {
+  S.dumpColor();
+  const CapturedStmt *CS = S.getCapturedStmt(OMPD_autotune_for);
+  llvm::errs()  << "captured statement\n"  ;
+
+  auto& Manager = StructInfoManager::getInstance();
+  std::vector<std::string> VarNames;
+  std::vector<clang::QualType> VarTypes;
+  std::vector<clang::QualType> VarSizes_user_provided;
+  std::vector<std::string> VarSizes_user_provided_str;
+  std::map<std::string, std::string> ReductionVariables;
+  std::map<std::string, std::vector<std::pair<clang::ValueDecl*,clang::QualType>>> SoA_Names; 
+  std::vector<std::string> PrivateVarNames;
+  
+  S.dumpColor();
+  for (auto *Clause : S.clauses()) {
+        if (auto *ArrSizeClause = dyn_cast<OMPTvmArrSizeClause>(Clause)) {
+            llvm::outs() << "Found OMPTvm_arr_sizeClause:\n";
+            
+            // Clause 내에 포함된 Expr들 출력
+            for (auto *Child : ArrSizeClause->children()) {
+                if (auto *DRE = dyn_cast<DeclRefExpr>(Child)) {
+                    llvm::outs() << "DeclRefExpr: " 
+                                 << DRE->getDecl()->getName() << "\n";
+                    VarNames.push_back(DRE->getDecl()->getName().str());
+                    VarTypes.push_back(DRE->getType());
+                  
+                } else if (auto *ILE = dyn_cast<InitListExpr>(Child)) {
+                    llvm::outs() << "InitListExpr: " << ILE->getType().getAsString() << "\n";
+
+                    VarSizes_user_provided.push_back(ILE->getType());
+                }
+            }
+        }
+        //map clause
+       if (auto *MapClause = dyn_cast<OMPMapClause>(Clause)) {
+          llvm::outs() << "=== Found OMPMapClause ===\n";
+
+          for (auto *Expr : MapClause->varlists()) {
+              llvm::outs() << "Processing mapped expression:\n";
+              Expr->dump();
+
+              clang::Expr *Cur = Expr;
+              clang::DeclRefExpr *FoundDRE = nullptr;
+              std::vector<int> dim_sizes;
+
+              // Bottom-up traversal: unwrap expression layers
+              while (Cur) {
+                  if (auto *ASE = dyn_cast<ArraySectionExpr>(Cur)) {
+                      if (auto *Len = dyn_cast_or_null<IntegerLiteral>(ASE->getLength())) {
+                          dim_sizes.push_back(Len->getValue().getSExtValue());
+                      }
+                      Cur = ASE->getBase();
+
+                  } else if (auto *ASE = dyn_cast<ArraySubscriptExpr>(Cur)) {
+                      // ArraySubscriptExpr doesn't expose length, but index might be useful
+                      if (auto *Idx = dyn_cast<IntegerLiteral>(ASE->getIdx())) {
+                          dim_sizes.push_back(Idx->getValue().getSExtValue());
+                      }
+                      Cur = ASE->getBase();
+
+                  } else if (auto *Cast = dyn_cast<ImplicitCastExpr>(Cur)) {
+                      Cur = Cast->getSubExpr();
+
+                  } else if (auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
+                      clang::QualType qt = DRE->getType();
+
+                      clang::QualType typeToCheck = qt;
+                      if (typeToCheck->isPointerType()) {
+                          typeToCheck = typeToCheck->getPointeeType();
+                      }
+
+                      // isStructureType() 대신 getAsRecordDecl()을 사용합니다.
+                      // 이 방법이 struct 선언 정보 전체에 접근하는 정석적인 방법입니다.
+                      if (const clang::RecordDecl *RD = typeToCheck->getAsRecordDecl()) {
+                          
+                          // isStruct()로 한번 더 확인하여 class나 union이 아닌지 명확히 할 수 있습니다.
+                          if (RD->isStruct()) {
+                              llvm::outs() << "Underlying type '" << typeToCheck.getAsString() 
+                                          << "' is a struct. Analyzing members...\n";
+
+                              // RecordDecl의 fields() 메소드로 모든 멤버를 순회합니다.
+                              for (const clang::FieldDecl *Field : RD->fields()) {
+                                  // 각 멤버(FieldDecl)의 이름과 타입을 가져옵니다.
+                                  std::string fieldName = Field->getNameAsString();
+                                  clang::QualType fieldType = Field->getType();
+
+                                  llvm::outs() << "  - Member: " << fieldName 
+                                              << ", Type: " << fieldType.getAsString() << "\n";
+                              }
+                          }
+                      } 
+
+                      FoundDRE = DRE;
+                      break;
+
+                  } else {
+                      break;  // Unknown Expr type
+                  }
+              }
+
+              // 처리 결과 저장
+              if (FoundDRE) {
+                  std::string VarName = FoundDRE->getDecl()->getName().str();
+                  llvm::outs() << "Mapped variable: " << VarName << "\n";
+                  VarNames.push_back(VarName);
+                  VarTypes.push_back(FoundDRE->getType());
+
+                  // 크기는 reverse (안쪽부터 수집되었으므로)
+                  std::reverse(dim_sizes.begin(), dim_sizes.end());
+
+                  std::string SizeStr = "{";
+                  for (size_t i = 0; i < dim_sizes.size(); ++i) {
+                      SizeStr += std::to_string(dim_sizes[i]);
+                      if (i + 1 < dim_sizes.size()) SizeStr += ", ";
+                  }
+                  SizeStr += "}";
+                  llvm::outs() << "User-provided shape: " << SizeStr << "\n";
+                  
+                  VarSizes_user_provided_str.push_back(SizeStr);
+                  // TODO: InitListExpr 생성해서 저장하고 싶다면 dim_sizes 기반으로 생성 가능
+                  // VarSizes_user_provided.push_back(...) 
+
+              } else {
+                  llvm::outs() << "Warning: Could not find DeclRefExpr in mapped expression.\n";
+                }
+            }
+        }
+
+         if (auto *TvmStructClause = dyn_cast<OMPTvmStructInfoClause>(Clause)) {
+          llvm::outs() << "Found OMP_struct_infoClause:\n";
+          std::vector<clang::QualType> Struct_Type;
+          for (auto *Child : TvmStructClause->children()) {
+            if (auto *ILE = dyn_cast<InitListExpr>(Child)) {
+              llvm::outs() << "InitListExpr: " << ILE->getType().getAsString() << "\n";
+              Struct_Type.push_back(ILE->getType());
+            }
+            //IntegerLiteral
+            if (auto *IL = dyn_cast<IntegerLiteral>(Child)) {
+              llvm::outs() << "IntegerLiteral: " << IL->getValue().getSExtValue() << "\n";
+              Struct_Type.push_back(IL->getType());
+            }
+          }
+          int i = 0;
+          for (auto *Child : TvmStructClause->children()) {
+            // 구조체 멤버 접근
+              if (auto *ME = dyn_cast<MemberExpr>(Child)) {
+                  if (auto *Base = ME->getBase()) { // MemberExpr의 Base를 탐색
+                      if (auto *DRE = dyn_cast<DeclRefExpr>(Base)) {
+                          std::string StructName = DRE->getDecl()->getNameAsString();
+                          Manager.setStructName(StructName);
+                          if(SoA_Names.find(StructName) == SoA_Names.end()){
+                            std::pair<clang::ValueDecl*,clang::QualType> pair = std::make_pair(ME->getMemberDecl(),Struct_Type[i]);
+                            std::vector<std::pair<clang::ValueDecl*,clang::QualType>> tmp;
+                            tmp.push_back(pair);
+                            SoA_Names[StructName] = tmp;
+                          }
+                          else{
+                              SoA_Names[StructName].push_back(std::make_pair(ME->getMemberDecl(),Struct_Type[i]));
+                          }
+                      }
+                      
+                  }
+                  i++;
+              } 
+              
+          }
+        }
+        if (auto *ReductionClause = dyn_cast<OMPReductionClause>(Clause)) {
+            llvm::outs() << "Found OMPReductionClause:\n";
+
+            for (auto *Child : ReductionClause->children()) {
+                // Check if the child is an ArraySectionExpr
+                 if (auto *ASE = dyn_cast<ArraySectionExpr>(Child)) {
+                    llvm::outs() << "ArraySectionExpr found.\n";
+
+                    // 재귀적 탐색을 위한 스택
+                    std::vector<Expr *> stack;
+                    stack.push_back(ASE);
+
+                    while (!stack.empty()) {
+                        Expr *Current = stack.back();
+                        stack.pop_back();
+
+                        // DeclRefExpr 발견 시 처리
+                        if (auto *DRE = dyn_cast<DeclRefExpr>(Current->IgnoreParenImpCasts())) {
+                            llvm::outs() << "DeclRefExpr: " 
+                                          << DRE->getDecl()->getName() << "\n";
+                            ReductionVariables[DRE->getDecl()->getName().str()] = ReductionClause->getNameInfo().getName().getAsString();
+                            continue;
+                        }
+
+                        // ArraySectionExpr 발견 시 재귀적으로 탐색
+                        if (auto *NestedASE = dyn_cast<ArraySectionExpr>(Current->IgnoreParenImpCasts())) {
+                            llvm::outs() << "Nested ArraySectionExpr found.\n";
+                            stack.push_back(NestedASE->getBase());
+                        } else {
+                            llvm::outs() << "Unhandled ExprNode type.\n";
+                        }
+                    }
+                }
+                // If the child is directly a DeclRefExpr
+                else if (auto *DRE = dyn_cast<DeclRefExpr>(Child)) {
+                    llvm::outs() << "Direct DeclRefExpr: " 
+                                  << DRE->getDecl()->getName() << "\n";
+                    ReductionVariables[DRE->getDecl()->getName().str()] = ReductionClause->getNameInfo().getName().getAsString();
+                    // ReductionVariables.push_back(DRE->getDecl()->getName().str());
+                }
+            }
+        }
+        //private clause
+        if (auto *PrivateClause = dyn_cast<OMPPrivateClause>(Clause)) {
+            llvm::outs() << "Found OMPPrivateClause:\n";
+            for (auto *Child : PrivateClause->children()) {
+                if (auto *DRE = dyn_cast<DeclRefExpr>(Child)) {
+                    llvm::outs() << "DeclRefExpr: " 
+                                  << DRE->getDecl()->getName() << "\n";
+                    PrivateVarNames.push_back(DRE->getDecl()->getName().str());
+                }
+            }
+        }
+        //
+    }
+
+    //print ReductionVariables
+    for (auto &Entry : ReductionVariables) {
+        llvm::errs() << "Reduction variable: " << Entry.first << "\n";
+        llvm::errs() << "  Reduction operation: " << Entry.second << "\n";
+    }
+    ReductionAnalyzer Analyzer(ReductionVariables);
+    Analyzer.TraverseStmt(const_cast<clang::Stmt*>(CS->getCapturedStmt()));
+
+    //print Analyzer.ReductionVarMap
+    for (auto &Entry : Analyzer.ReductionVarMap) {
+        llvm::errs() << "Reduction variable: " << Entry.first << "\n";
+        for (const auto &Axis : Entry.second.second) {
+            llvm::errs() << "  Axis: " << Axis << "\n";
+        }
+        llvm::errs() << "spatial axis: ";
+        for (const auto &Axis : Entry.second.first) {
+            llvm::errs() << Axis << " ";
+        }
+    }
+  
+
+  std::map<std::string, std::vector<tvm::PrimExpr>> VarSizeMap;
+  
+  for (int i = 0; i < VarNames.size(); i++) {
+      // std::vector<tvm::PrimExpr> ArraySizes;
+      // clang::QualType QT = VarSizes_user_provided[i];
+
+      // while (QT->isArrayType()) {
+      //     if (const auto *CAT = llvm::dyn_cast<clang::ConstantArrayType>(QT)) {
+      //         auto size = CAT->getSize().getZExtValue();
+      //         ArraySizes.push_back(tvm::IntImm(tvm::DataType::Int(32), size));
+      //         QT = CAT->getElementType();
+      //     } else {
+      //         llvm::outs() << "Non-constant size array for variable: " << VarNames[i] << "\n";
+      //         break;
+      //     }
+      // }
+      std::string A = VarSizes_user_provided_str[i];
+      std::vector<tvm::PrimExpr> ArraySizes;
+
+      // 문자열 전처리: 중괄호 제거
+      A.erase(std::remove(A.begin(), A.end(), '{'), A.end());
+      A.erase(std::remove(A.begin(), A.end(), '}'), A.end());
+
+      // 파싱하여 IntImm로 변환
+      std::istringstream iss(A);
+      std::string token;
+      while (std::getline(iss, token, ',')) {
+          // 앞뒤 공백 제거
+          token.erase(0, token.find_first_not_of(" \t"));
+          token.erase(token.find_last_not_of(" \t") + 1);
+
+          if (!token.empty()) {
+              int dim = std::stoi(token);
+              ArraySizes.push_back(tvm::IntImm(tvm::DataType::Int(32), dim));
+          }
+      }
+      
+
+
+      VarSizeMap[VarNames[i]] = ArraySizes;
+
+      llvm::outs() << "VarName: " << VarNames[i] << "\n";
+      for (auto size : ArraySizes) {
+          std::cout << size << " ";
+      }
+      std::cout << std::endl;
+  }
+
+
+  llvm::Value *NumThreads = nullptr;
+  //emitParallelOutlinedFunction -> emitParallelOrTeamsOutlinedFunction -> GenerateOpenMPCapturedStmtFunction (juseong)
+  llvm::errs()  << "Entering GenerateOpenMPCapturedStmtFunction\n"  ;
+  // PrintCapturedStmt(CS);
+  // CS->dumpColor();
+  // get clause of the captured statement
+
+  const clang::SourceManager &SM = CGF.CGM.getContext().getSourceManager();
+
+  // 메인 소스 파일 ID 가져오기
+  clang::FileID MainFileID = SM.getMainFileID();
+  const clang::FileEntry *MainFileEntry = SM.getFileEntryForID(MainFileID);
+
+  if (MainFileEntry) {
+      llvm::StringRef MainFilePath = MainFileEntry->tryGetRealPathName();
+      llvm::errs() << "Main source file path: " << MainFilePath << "\n";
+  } else {
+      llvm::errs() << "Failed to retrieve main source file path.\n";
+  }
+  std::string MainFilePath = MainFileEntry->tryGetRealPathName().str();
+  processCapturedStmt(CS, MainFilePath, VarSizeMap, ReductionVariables, Analyzer.ReductionVarMap, SoA_Names, PrivateVarNames);
+  
+
+  llvm::Function *OutlinedFn =
+      CGF.CGM.getOpenMPRuntime().emitAutotuneOutlinedFunction(
+          CGF, S, *CS->getCapturedDecl()->param_begin(), InnermostKind,
+          CodeGen);
+
+  if (const auto *NumThreadsClause = S.getSingleClause<OMPNumThreadsClause>()) {
+    CodeGenFunction::RunCleanupsScope NumThreadsScope(CGF);
+    NumThreads = CGF.EmitScalarExpr(NumThreadsClause->getNumThreads(),
+                                    /*IgnoreResultAssign=*/true);
+    CGF.CGM.getOpenMPRuntime().emitNumThreadsClause(
+        CGF, NumThreads, NumThreadsClause->getBeginLoc());
+  }
+  if (const auto *ProcBindClause = S.getSingleClause<OMPProcBindClause>()) {
+    CodeGenFunction::RunCleanupsScope ProcBindScope(CGF);
+    CGF.CGM.getOpenMPRuntime().emitProcBindClause(
+        CGF, ProcBindClause->getProcBindKind(), ProcBindClause->getBeginLoc());
+  }
+  const Expr *IfCond = nullptr;
+  for (const auto *C : S.getClausesOfKind<OMPIfClause>()) {
+    if (C->getNameModifier() == OMPD_unknown ||
+        C->getNameModifier() == OMPD_parallel) {
+      IfCond = C->getCondition();
+      break;
+    }
+  }
+
+  OMPParallelScope Scope(CGF, S);
+  llvm::SmallVector<llvm::Value *, 16> CapturedVars;
+  // Combining 'distribute' with 'for' requires sharing each 'distribute' chunk
+  // lower and upper bounds with the pragma 'for' chunking mechanism.
+  // The following lambda takes care of appending the lower and upper bound
+  // parameters when necessary
+  CodeGenBoundParameters(CGF, S, CapturedVars);
+  CGF.GenerateOpenMPCapturedVars(*CS, CapturedVars);
+  // llvm::errs() << "CodeGenFunction state:\n";
+  // llvm::errs() << "Current Function: " << (CGF.CurFn ? CGF.CurFn->getName() : "None") << "\n";
+  // llvm::errs() << "Current Block: " << (CGF.Builder.GetInsertBlock() ? CGF.Builder.GetInsertBlock()->getName() : "None") << "\n";
+  // llvm::errs() << "Generated function CGF.CurFn before:\n";
+  // CGF.CurFn->print(llvm::errs());
+
+  CGF.CGM.getOpenMPRuntime().emitParallelCall(CGF, S.getBeginLoc(), OutlinedFn,
+                                              CapturedVars, IfCond, NumThreads);
+  // llvm::errs() << "Generated function CGF.CurFn after:\n";
+  // CGF.CurFn->print(llvm::errs());
+  // print OutlinedFn
+  // llvm::errs() << "Generated function OutlinedFn:\n";
+  // OutlinedFn->print(llvm::errs());
+
+  
 }
 
 static bool isAllocatableDecl(const VarDecl *VD) {
@@ -4416,6 +9334,7 @@ void CodeGenFunction::EmitOMPCriticalDirective(const OMPCriticalDirective &S) {
                                             CodeGen, S.getBeginLoc(), Hint);
 }
 
+//juseong_checkpoint
 void CodeGenFunction::EmitOMPParallelForDirective(
     const OMPParallelForDirective &S) {
   // Emit directive as a combined directive that consists of two implicit
@@ -4442,6 +9361,80 @@ void CodeGenFunction::EmitOMPParallelForDirective(
     auto LPCRegion =
         CGOpenMPRuntime::LastprivateConditionalRAII::disable(*this, S);
     emitCommonOMPParallelDirective(*this, S, OMPD_for, CodeGen,
+                                   emitEmptyBoundParameters);
+    if (IsInscan)
+      emitScanBasedDirectiveFinals(*this, S, NumIteratorsGen);
+  }
+  // Check for outer lastprivate conditional update.
+  checkForLastprivateConditionalUpdate(*this, S);
+}
+
+//Juseong
+void CodeGenFunction::EmitOMPAutotuneDirective(
+    const OMPAutotuneDirective &S) {
+  // Emit directive as a combined directive that consists of two implicit
+  // directives: 'parallel' with 'for' directive.
+  llvm::errs() << "Entering EmitOMPAutotuneDirective\n";
+  auto &&CodeGen = [&S](CodeGenFunction &CGF, PrePostActionTy &Action) {
+    Action.Enter(CGF);
+    emitOMPCopyinClause(CGF, S);
+    (void)emitWorksharingDirective(CGF, S, S.hasCancel());
+  };
+  {
+    const auto &&NumIteratorsGen = [&S](CodeGenFunction &CGF) {
+      CodeGenFunction::OMPLocalDeclMapRAII Scope(CGF);
+      CGCapturedStmtInfo CGSI(CR_OpenMP);
+      CodeGenFunction::CGCapturedStmtRAII CapInfoRAII(CGF, &CGSI);
+      OMPLoopScope LoopScope(CGF, S);
+      return CGF.EmitScalarExpr(S.getNumIterations());
+    };
+    bool IsInscan = llvm::any_of(S.getClausesOfKind<OMPReductionClause>(),
+                     [](const OMPReductionClause *C) {
+                       return C->getModifier() == OMPC_REDUCTION_inscan;
+                     });
+    if (IsInscan)
+      emitScanBasedDirectiveDecls(*this, S, NumIteratorsGen);
+    auto LPCRegion =
+        CGOpenMPRuntime::LastprivateConditionalRAII::disable(*this, S);
+    llvm::errs() << "Entering emitCommonOMPParallelDirective\n";
+    emitAutotuneDirective(*this, S, OMPD_for, CodeGen,
+                                   emitEmptyBoundParameters);
+    if (IsInscan)
+      emitScanBasedDirectiveFinals(*this, S, NumIteratorsGen);
+  }
+  // Check for outer lastprivate conditional update.
+  checkForLastprivateConditionalUpdate(*this, S);
+}
+
+
+void CodeGenFunction::EmitOMPAutotuneForDirective(
+    const OMPAutotuneForDirective &S) {
+  // Emit directive as a combined directive that consists of two implicit
+  // directives: 'parallel' with 'for' directive.
+  llvm::errs() << "Entering EmitOMPAutotuneForDirective\n";
+  auto &&CodeGen = [&S](CodeGenFunction &CGF, PrePostActionTy &Action) {
+    Action.Enter(CGF);
+    emitOMPCopyinClause(CGF, S);
+    (void)emitWorksharingDirective(CGF, S, S.hasCancel());
+  };
+  {
+    const auto &&NumIteratorsGen = [&S](CodeGenFunction &CGF) {
+      CodeGenFunction::OMPLocalDeclMapRAII Scope(CGF);
+      CGCapturedStmtInfo CGSI(CR_OpenMP);
+      CodeGenFunction::CGCapturedStmtRAII CapInfoRAII(CGF, &CGSI);
+      OMPLoopScope LoopScope(CGF, S);
+      return CGF.EmitScalarExpr(S.getNumIterations());
+    };
+    bool IsInscan = llvm::any_of(S.getClausesOfKind<OMPReductionClause>(),
+                     [](const OMPReductionClause *C) {
+                       return C->getModifier() == OMPC_REDUCTION_inscan;
+                     });
+    if (IsInscan)
+      emitScanBasedDirectiveDecls(*this, S, NumIteratorsGen);
+    auto LPCRegion =
+        CGOpenMPRuntime::LastprivateConditionalRAII::disable(*this, S);
+    llvm::errs() << "Entering emitCommonOMPParallelDirective_\n";
+    emitAutotuneDirective(*this, S, OMPD_for, CodeGen,
                                    emitEmptyBoundParameters);
     if (IsInscan)
       emitScanBasedDirectiveFinals(*this, S, NumIteratorsGen);
@@ -7242,7 +12235,7 @@ CodeGenFunction::getOMPCancelDestination(OpenMPDirectiveKind Kind) {
       Kind == OMPD_master_taskloop || Kind == OMPD_parallel_master_taskloop)
     return ReturnBlock;
   assert(Kind == OMPD_for || Kind == OMPD_section || Kind == OMPD_sections ||
-         Kind == OMPD_parallel_sections || Kind == OMPD_parallel_for ||
+         Kind == OMPD_parallel_sections || Kind == OMPD_parallel_for || Kind == OMPD_autotune || Kind == OMPD_autotune_for ||
          Kind == OMPD_distribute_parallel_for ||
          Kind == OMPD_target_parallel_for ||
          Kind == OMPD_teams_distribute_parallel_for ||

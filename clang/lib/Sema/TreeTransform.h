@@ -2061,6 +2061,22 @@ public:
         Allocate, VarList, StartLoc, LParenLoc, ColonLoc, EndLoc);
   }
 
+  OMPClause *RebuildOMPTvmStructInfoClause(
+                                                      ArrayRef<Expr *> TvmMemberName,
+                                                      ArrayRef<Expr *> SizeExprs,
+                                                      SourceLocation StartLoc,
+                                                      SourceLocation LParenLoc,
+                                                      SourceLocation EndLoc) {
+  return getSema().OpenMP().ActOnOpenMPTvmStructInfoClause(
+      TvmMemberName, SizeExprs, StartLoc, LParenLoc, EndLoc);
+}
+OMPClause *RebuildOMPTvmArrSizeClause(ArrayRef<Expr *> VarList, ArrayRef<Expr *> SizeExprs,
+                                      SourceLocation StartLoc,
+                                      SourceLocation LParenLoc,
+                                      SourceLocation EndLoc) {
+  return getSema().OpenMP().ActOnOpenMPTvmArrSizeClause(
+      VarList, SizeExprs, StartLoc, LParenLoc, EndLoc);
+}
   /// Build a new OpenMP 'num_teams' clause.
   ///
   /// By default, performs semantic analysis to build the new statement.
@@ -9272,6 +9288,28 @@ StmtResult TreeTransform<Derived>::TransformOMPParallelForDirective(
 }
 
 template <typename Derived>
+StmtResult TreeTransform<Derived>::TransformOMPAutotuneDirective(
+    OMPAutotuneDirective *D) {
+  DeclarationNameInfo DirName;
+  getDerived().getSema().OpenMP().StartOpenMPDSABlock(
+      OMPD_autotune, DirName, nullptr, D->getBeginLoc());
+  StmtResult Res = getDerived().TransformOMPExecutableDirective(D);
+  getDerived().getSema().OpenMP().EndOpenMPDSABlock(Res.get());
+  return Res;
+}
+
+template <typename Derived>
+StmtResult TreeTransform<Derived>::TransformOMPAutotuneForDirective(
+    OMPAutotuneForDirective *D) {
+  DeclarationNameInfo DirName;
+  getDerived().getSema().OpenMP().StartOpenMPDSABlock(
+      OMPD_autotune_for, DirName, nullptr, D->getBeginLoc());
+  StmtResult Res = getDerived().TransformOMPExecutableDirective(D);
+  getDerived().getSema().OpenMP().EndOpenMPDSABlock(Res.get());
+  return Res;
+}
+
+template <typename Derived>
 StmtResult TreeTransform<Derived>::TransformOMPParallelForSimdDirective(
     OMPParallelForSimdDirective *D) {
   DeclarationNameInfo DirName;
@@ -10780,6 +10818,62 @@ TreeTransform<Derived>::TransformOMPAllocateClause(OMPAllocateClause *C) {
   return getDerived().RebuildOMPAllocateClause(
       Allocator, Vars, C->getBeginLoc(), C->getLParenLoc(), C->getColonLoc(),
       C->getEndLoc());
+}
+
+template <typename Derived>
+OMPClause *
+TreeTransform<Derived>::TransformOMPTvmArrSizeClause(OMPTvmArrSizeClause *C) {
+ // 크기 표현식 리스트 변환
+  SmallVector<Expr *, 16> SizeExprs;
+  SizeExprs.reserve(C->getSizeExprs().size());
+  for (Expr *SE : C->getSizeExprs()) {
+    ExprResult ESize = getDerived().TransformExpr(SE);
+    if (ESize.isInvalid())
+      return nullptr;
+    SizeExprs.push_back(ESize.get());
+  }
+
+  // 변수 목록 변환
+  llvm::SmallVector<Expr *, 16> Vars;
+  Vars.reserve(C->varlist_size());
+  for (auto *VE : C->varlists()) {
+    ExprResult EVar = getDerived().TransformExpr(cast<Expr>(VE));
+    if (EVar.isInvalid())
+      return nullptr;
+    Vars.push_back(EVar.get());
+  }
+
+  return getDerived().RebuildOMPTvmArrSizeClause(
+    Vars, SizeExprs, C->getBeginLoc(), C->getLParenLoc(), C->getEndLoc());
+}
+
+template <typename Derived>
+OMPClause *
+TreeTransform<Derived>::TransformOMPTvmStructInfoClause(OMPTvmStructInfoClause *C) {
+  // 멤버 이름 변환
+  llvm::SmallVector<Expr *, 16> MemberNames;
+  MemberNames.reserve(C->varlist_size());
+  for (auto *VE : C->varlists()) {
+    ExprResult EVar = getDerived().TransformExpr(cast<Expr>(VE));
+  
+    if (EVar.isInvalid())
+      return nullptr;
+    MemberNames.push_back(EVar.get());
+  }
+
+
+  // 멤버 크기 변환
+  llvm::SmallVector<Expr *, 16> MemberSizes;
+  MemberSizes.reserve(C->getTvmMemberSizes().size());
+  for (Expr *MS : C->getTvmMemberSizes()) {
+    ExprResult EMSize = getDerived().TransformExpr(MS);
+    if(EMSize.isInvalid())
+      return nullptr;
+    MemberSizes.push_back(EMSize.get());
+  }
+
+  return getDerived().RebuildOMPTvmStructInfoClause(
+    MemberNames, MemberSizes, C->getBeginLoc(), C->getLParenLoc(), C->getEndLoc());
 }
 
 template <typename Derived>

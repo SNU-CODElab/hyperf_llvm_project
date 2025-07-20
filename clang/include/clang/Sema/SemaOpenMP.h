@@ -468,7 +468,16 @@ public:
   StmtResult ActOnOpenMPParallelForDirective(
       ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
       SourceLocation EndLoc, VarsWithInheritedDSAType &VarsWithImplicitDSA);
-  /// Called on well-formed '\#pragma omp parallel for simd' after
+  /// Called on well-formed '\#pragma omp tvm for' after parsing
+  /// of the  associated statement.
+  StmtResult ActOnOpenMPAutotuneDirective(
+      ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
+      SourceLocation EndLoc, VarsWithInheritedDSAType &VarsWithImplicitDSA);
+
+  StmtResult ActOnOpenMPAutotuneForDirective(
+      ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
+      SourceLocation EndLoc, VarsWithInheritedDSAType &VarsWithImplicitDSA);
+  /// Called on well-formed '\#pragma omp parallel simd' after
   /// parsing of the  associated statement.
   StmtResult ActOnOpenMPParallelForSimdDirective(
       ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
@@ -1100,6 +1109,11 @@ public:
     SourceLocation OmpAllMemoryLoc;
     SourceLocation
         StepModifierLoc; /// 'step' modifier location for linear clause
+
+    SmallVector<Expr *, 16> TvmArrSizeExprs;
+    SmallVector<Expr *, 8> VarExprs;
+    SmallVector<Expr *, 8> TvmMemberName;
+    // SmallVector<QualType, 8> TvmMemberType;
   };
 
   OMPClause *ActOnOpenMPVarListClause(OpenMPClauseKind Kind,
@@ -1121,6 +1135,20 @@ public:
   ActOnOpenMPAllocateClause(Expr *Allocator, ArrayRef<Expr *> VarList,
                             SourceLocation StartLoc, SourceLocation ColonLoc,
                             SourceLocation LParenLoc, SourceLocation EndLoc);
+  /// Called on well-formed 'tvm' clause.
+  OMPClause *
+  ActOnOpenMPTvmArrSizeClause(ArrayRef<Expr *> VarExprs,
+                                        ArrayRef<Expr *> SizeExpr,
+                                        SourceLocation StartLoc,
+                                        SourceLocation LParenLoc,
+                                        SourceLocation EndLoc);
+ OMPClause *
+ ActOnOpenMPTvmStructInfoClause(ArrayRef<Expr *> TvmMemberName,
+                                                      ArrayRef<Expr *> SizeExprs,
+                                                      SourceLocation StartLoc,
+                                                      SourceLocation LParenLoc,
+                                                      SourceLocation EndLoc);
+
   /// Called on well-formed 'private' clause.
   OMPClause *ActOnOpenMPPrivateClause(ArrayRef<Expr *> VarList,
                                       SourceLocation StartLoc,

@@ -2187,6 +2187,8 @@ public:
   void VisitOMPMasterDirective(const OMPMasterDirective *D);
   void VisitOMPCriticalDirective(const OMPCriticalDirective *D);
   void VisitOMPParallelForDirective(const OMPParallelForDirective *D);
+  void VisitOMPAutotuneDirective(const OMPAutotuneDirective *D);
+  void VisitOMPAutotuneForDirective(const OMPAutotuneForDirective *D);
   void VisitOMPParallelForSimdDirective(const OMPParallelForSimdDirective *D);
   void VisitOMPParallelMasterDirective(const OMPParallelMasterDirective *D);
   void VisitOMPParallelMaskedDirective(const OMPParallelMaskedDirective *D);
@@ -2536,6 +2538,21 @@ void OMPClauseEnqueue::VisitOMPAllocateClause(const OMPAllocateClause *C) {
   VisitOMPClauseList(C);
   Visitor->AddStmt(C->getAllocator());
 }
+void OMPClauseEnqueue::VisitOMPTvmArrSizeClause(const OMPTvmArrSizeClause *C) {
+  VisitOMPClauseList(C);
+  for (const auto *E : C->getSizeExprs()){
+    Visitor->AddStmt(E);
+  }
+}
+
+void OMPClauseEnqueue::VisitOMPTvmStructInfoClause(const OMPTvmStructInfoClause *C) {
+  VisitOMPClauseList(C);
+
+  for (const Expr *E : C->getTvmMemberSizes()) {
+    Visitor->AddStmt(E);
+  }
+}
+
 void OMPClauseEnqueue::VisitOMPPrivateClause(const OMPPrivateClause *C) {
   VisitOMPClauseList(C);
   for (const auto *E : C->private_copies()) {
@@ -3252,6 +3269,16 @@ void EnqueueVisitor::VisitOMPCriticalDirective(const OMPCriticalDirective *D) {
 
 void EnqueueVisitor::VisitOMPParallelForDirective(
     const OMPParallelForDirective *D) {
+  VisitOMPLoopDirective(D);
+}
+
+void EnqueueVisitor::VisitOMPAutotuneDirective(
+    const OMPAutotuneDirective *D) {
+  VisitOMPLoopDirective(D);
+}
+
+void EnqueueVisitor::VisitOMPAutotuneForDirective(
+    const OMPAutotuneForDirective *D) {
   VisitOMPLoopDirective(D);
 }
 
@@ -6097,6 +6124,10 @@ CXString clang_getCursorKindSpelling(enum CXCursorKind Kind) {
     return cxstring::createRef("OMPCriticalDirective");
   case CXCursor_OMPParallelForDirective:
     return cxstring::createRef("OMPParallelForDirective");
+  case CXCursor_OMPAutotuneDirective: //juseong
+    return cxstring::createRef("OMPAutotuneDirective");
+  case CXCursor_OMPAutotuneForDirective: //juseong
+    return cxstring::createRef("OMPPAutotuneForDirective");
   case CXCursor_OMPParallelForSimdDirective:
     return cxstring::createRef("OMPParallelForSimdDirective");
   case CXCursor_OMPParallelMasterDirective:

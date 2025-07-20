@@ -36,7 +36,20 @@ using namespace llvm::omp;
 //===----------------------------------------------------------------------===//
 // OpenMP declarative directives.
 //===----------------------------------------------------------------------===//
+void PrintCurrentToken(const Token &Tok, const Preprocessor &PP) {
+    // 토큰 종류 가져오기
+    tok::TokenKind Kind = Tok.getKind();
 
+    // 토큰 종류를 문자열로 변환
+    const char *KindName = tok::getTokenName(Kind);
+
+    // 토큰 스펠링 가져오기
+    StringRef TokenSpelling = PP.getSpelling(Tok);
+
+    // 출력 (LLVM의 raw_ostream 사용)
+    llvm::outs() << "현재 토큰 종류: " << KindName << "\n";
+    llvm::outs() << "현재 토큰 스펠링: " << TokenSpelling << "\n";
+}
 namespace {
 enum OpenMPDirectiveKindEx {
   OMPD_cancellation = llvm::omp::Directive_enumSize + 1,
@@ -153,6 +166,7 @@ static OpenMPDirectiveKindExWrapper parseOpenMPDirectiveKind(Parser &P) {
       {OMPD_target_exit, OMPD_data, OMPD_target_exit_data},
       {OMPD_for, OMPD_simd, OMPD_for_simd},
       {OMPD_parallel, OMPD_for, OMPD_parallel_for},
+      {OMPD_autotune, OMPD_for, OMPD_autotune_for},
       {OMPD_parallel_for, OMPD_simd, OMPD_parallel_for_simd},
       {OMPD_parallel, OMPD_loop, OMPD_parallel_loop},
       {OMPD_parallel, OMPD_sections, OMPD_parallel_sections},
@@ -2401,6 +2415,8 @@ Parser::DeclGroupPtrTy Parser::ParseOpenMPDeclarativeDirectiveWithExtDecl(
   case OMPD_ordered:
   case OMPD_critical:
   case OMPD_parallel_for:
+  case OMPD_autotune:
+  case OMPD_autotune_for:
   case OMPD_parallel_for_simd:
   case OMPD_parallel_sections:
   case OMPD_parallel_master:
@@ -2810,6 +2826,8 @@ StmtResult Parser::ParseOpenMPDeclarativeOrExecutableDirective(
   case OMPD_master:
   case OMPD_critical:
   case OMPD_parallel_for:
+  case OMPD_autotune:
+  case OMPD_autotune_for:
   case OMPD_parallel_for_simd:
   case OMPD_parallel_sections:
   case OMPD_parallel_master:
@@ -3388,6 +3406,8 @@ OMPClause *Parser::ParseOpenMPClause(OpenMPDirectiveKind DKind,
   case OMPC_is_device_ptr:
   case OMPC_has_device_addr:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_nontemporal:
   case OMPC_inclusive:
   case OMPC_exclusive:
@@ -4483,6 +4503,225 @@ static bool parseStepSize(Parser &P, SemaOpenMP::OpenMPVarListDataTy &Data,
   return false;
 }
 
+struct TVMArrayInfo {
+    Expr *BaseVar;                     // 기본 변수 (예: A)
+    SmallVector<Expr *, 4> Sizes;      // 배열 크기 표현식들 (예: 2, 2)
+};
+
+bool ExtractVarAndSizes(Expr *E, TVMArrayInfo &Info, ASTContext &ASTCtx, SourceLocation Loc) {
+    // 초기화
+    Info.BaseVar = nullptr;
+    Info.Sizes.clear();
+
+    // ArraySectionExpr로 캐스팅
+    ArraySectionExpr *SubExpr = dyn_cast<ArraySectionExpr>(E);
+    if (!SubExpr) {
+        llvm::errs() << "Error: Expected an array section expression.\n";
+        return false;
+    }
+
+    SmallVector<Expr*, 8> AllDims; // 모든 차원의 사이즈를 모을 벡터
+
+    // 재귀적으로 base를 따라가며 모든 차원 정보 추출
+    while (SubExpr) {
+        Expr *Base = SubExpr->getBase()->IgnoreParenImpCasts();
+
+        Expr *Lower = SubExpr->getLowerBound();
+        Expr *Length = SubExpr->getLength();
+
+        if (!Lower || !Length) {
+            llvm::errs() << "Error: Missing lower or length in array section.\n";
+            return false;
+        }
+
+        Lower = Lower->IgnoreParenImpCasts();
+        Length = Length->IgnoreParenImpCasts();
+
+        IntegerLiteral *LowerIL = dyn_cast<IntegerLiteral>(Lower);
+        IntegerLiteral *LengthIL = dyn_cast<IntegerLiteral>(Length);
+
+        if (!LowerIL || !LengthIL) {
+            llvm::errs() << "Error: Non-integer dimension detected in array section.\n";
+            return false;
+        }
+
+        const llvm::APInt &LowerVal = LowerIL->getValue();
+        const llvm::APInt &LengthVal = LengthIL->getValue();
+
+        // lower bound가 0이 아니면 에러
+        if (!LowerVal.isZero()) {
+            llvm::errs() << "Error: Non-zero lower bound found.\n";
+            return false;
+        }
+
+        // length 값이 사이즈가 됨
+        IntegerLiteral *SizeIL = IntegerLiteral::Create(ASTCtx, LengthVal, ASTCtx.IntTy, Loc);
+        AllDims.push_back(SizeIL);
+
+        // 다음 차원 확인
+        SubExpr = dyn_cast<ArraySectionExpr>(Base);
+        if (!SubExpr) {
+            // 베이스 변수 확인
+            DeclRefExpr *DeclRef = dyn_cast<DeclRefExpr>(Base);
+            if (DeclRef) {
+                Info.BaseVar = DeclRef;
+            } else {
+                llvm::errs() << "Error: Expected a variable in ArraySectionExpr base.\n";
+                return false;
+            }
+        }
+    }
+
+
+    QualType ArrayType = ASTCtx.IntTy; // 초기 타입 (가장 안쪽 요소 타입)
+    for (auto DimIt = AllDims.begin(); DimIt != AllDims.end(); ++DimIt) {
+        // 크기를 정수 리터럴로 변환
+        llvm::APSInt DimensionValue;
+        if (const IntegerLiteral *IL = dyn_cast<IntegerLiteral>(*DimIt)) {
+            DimensionValue = IL->getValue();
+        } else {
+            llvm::errs() << "Error: Non-integer dimension detected.\n";
+            return false;
+        }
+
+        // 새 배열 타입 생성
+        ArrayType = ASTCtx.getConstantArrayType(
+            ArrayType,                    // 현재 타입을 배열 요소로 사용
+            llvm::APInt(32, DimensionValue.getLimitedValue()), // 크기
+            nullptr,                      // 크기 표현식 (없으면 nullptr)
+            ArraySizeModifier::Normal, // 크기 수정자
+            0                             // 인덱스 타입 수정자
+        );
+    }
+
+    // InitListExpr 생성
+    AllDims.clear();
+    InitListExpr *InitExpr = new (ASTCtx) InitListExpr(
+        ASTCtx, Loc, AllDims, Loc);
+
+    // InitListExpr에 타입 설정
+    InitExpr->setType(ArrayType);
+    Info.Sizes.push_back(InitExpr); // InitListExpr 추가
+
+    return true;   
+}
+
+struct TVMStructInfo {
+    Expr* MemberName;             // 멤버 이름
+    SmallVector<Expr *, 4> MemberSizes;            // 배열 멤버가 있을 경우 크기 표현식
+};
+
+
+bool ExtractStructInfo(Expr *E, TVMStructInfo &StructInfo, ASTContext &ASTCtx, SourceLocation Loc) {
+    // 초기화
+    StructInfo.MemberName = nullptr;
+    StructInfo.MemberSizes.clear();
+
+    if (auto *ASE = dyn_cast<ArraySectionExpr>(E)) {
+      SmallVector<Expr*, 8> AllDims; // 모든 차원의 사이즈를 모을 벡터
+
+      // 재귀적으로 base를 따라가며 모든 차원 정보 추출
+      while (ASE) {
+          Expr *Base = ASE->getBase()->IgnoreParenImpCasts();
+
+          Expr *Lower = ASE->getLowerBound();
+          Expr *Length = ASE->getLength();
+
+          if (!Lower || !Length) {
+              llvm::errs() << "Error: Missing lower or length in array section.\n";
+              return false;
+          }
+
+          Lower = Lower->IgnoreParenImpCasts();
+          Length = Length->IgnoreParenImpCasts();
+
+          IntegerLiteral *LowerIL = dyn_cast<IntegerLiteral>(Lower);
+          IntegerLiteral *LengthIL = dyn_cast<IntegerLiteral>(Length);
+
+          if (!LowerIL || !LengthIL) {
+              llvm::errs() << "Error: Non-integer dimension detected in array section.\n";
+              return false;
+          }
+
+          const llvm::APInt &LowerVal = LowerIL->getValue();
+          const llvm::APInt &LengthVal = LengthIL->getValue();
+
+          // lower bound가 0이 아니면 에러
+          if (!LowerVal.isZero()) {
+              llvm::errs() << "Error: Non-zero lower bound found.\n";
+              return false;
+          }
+
+          // length 값이 사이즈가 됨
+          IntegerLiteral *SizeIL = IntegerLiteral::Create(ASTCtx, LengthVal, ASTCtx.IntTy, Loc);
+          AllDims.push_back(SizeIL);
+
+          // 다음 차원 확인
+          ASE = dyn_cast<ArraySectionExpr>(Base);
+          if (!ASE) {
+              // 베이스 변수 확인
+              MemberExpr *Member = dyn_cast<MemberExpr>(Base);
+              if (Member) {
+                  StructInfo.MemberName = Member;
+              } else {
+                  llvm::errs() << "Error: Expected a variable in ArraySectionExpr base.\n";
+                  return false;
+              }
+          }
+      }
+
+
+      QualType ArrayType = ASTCtx.IntTy; // 초기 타입 (가장 안쪽 요소 타입)
+      for (auto DimIt = AllDims.begin(); DimIt != AllDims.end(); ++DimIt) {
+          // 크기를 정수 리터럴로 변환
+          llvm::APSInt DimensionValue;
+          if (const IntegerLiteral *IL = dyn_cast<IntegerLiteral>(*DimIt)) {
+              DimensionValue = IL->getValue();
+          } else {
+              llvm::errs() << "Error: Non-integer dimension detected.\n";
+              return false;
+          }
+
+          // 새 배열 타입 생성
+          ArrayType = ASTCtx.getConstantArrayType(
+              ArrayType,                    // 현재 타입을 배열 요소로 사용
+              llvm::APInt(32, DimensionValue.getLimitedValue()), // 크기
+              nullptr,                      // 크기 표현식 (없으면 nullptr)
+              ArraySizeModifier::Normal, // 크기 수정자
+              0                             // 인덱스 타입 수정자
+          );
+      }
+      // InitListExpr 생성
+      AllDims.clear();
+      InitListExpr *InitExpr = new (ASTCtx) InitListExpr(
+          ASTCtx, Loc, AllDims, Loc);
+
+      // InitListExpr에 타입 설정
+      InitExpr->setType(ArrayType);
+      StructInfo.MemberSizes.push_back(InitExpr); // InitListExpr 추가
+      return true;
+    }
+    /// MemberExpr 인 경우
+    else if (auto *Member = dyn_cast<MemberExpr>(E)) {
+        StructInfo.MemberName = Member;
+
+        // 타입 확인
+        QualType MemberType = Member->getType();
+        llvm::APInt SizeValue(/*BitWidth=*/32, /*Value=*/0, /*isSigned=*/true); // 기본값: 0
+
+        if (MemberType->isPointerType()) {
+            SizeValue = llvm::APInt(/*BitWidth=*/32, /*Value=*/-1, /*isSigned=*/true); // 포인터: -1
+        }
+
+        IntegerLiteral *SizeLiteral = IntegerLiteral::Create(ASTCtx, SizeValue, ASTCtx.IntTy, Loc);
+        StructInfo.MemberSizes.push_back(SizeLiteral);
+
+        return true;
+    }
+    llvm::errs() << "Error: Unhandled expression type in ExtractStructInfo.\n";
+    return false;
+}
+
 /// Parses clauses with list.
 bool Parser::ParseOpenMPVarList(OpenMPDirectiveKind DKind,
                                 OpenMPClauseKind Kind,
@@ -4789,7 +5028,109 @@ bool Parser::ParseOpenMPVarList(OpenMPDirectiveKind DKind,
       SkipUntil(tok::comma, tok::r_paren, tok::annot_pragma_openmp_end,
                 StopBeforeMatch);
     }
-  } else if (Kind == OMPC_adjust_args) {
+  }
+  else if (Kind == OMPC_tvm_arr_size) {
+    SmallVector<Expr *, 8> ExprList;
+    Sema &Actions = getActions();
+    ASTContext &ASTCtx = Actions.getASTContext();
+
+    // Expect and consume '('
+    // BalancedDelimiterTracker T(*this, tok::l_paren);
+    // if (T.expectAndConsume(diag::err_expected_lparen_after, /*After*/ "tvm_arr_size")) {
+    //     // Handle error if '(' is not found
+    //     return true;
+    // }
+
+    //print expr
+
+    // Parse the list of expressions separated by commas
+    if (ParseExpressionList(ExprList)) {
+        SkipUntil(tok::r_paren, tok::annot_pragma_openmp_end, StopBeforeMatch);
+        return true;
+    }
+    //print ExprList
+    // llvm::errs() << "ExprList: \n";
+    // for (auto E : ExprList) {
+    //     E->dump();
+    // }
+
+    // Consume the closing ')'
+    // if (ExpectAndConsume(tok::r_paren, diag::err_expected_rparen_after)) {
+    //     SkipUntil(tok::annot_pragma_openmp_end, StopBeforeMatch);
+    //     return true;
+    // }
+
+    // Process each expression in the list
+    for (Expr *E : ExprList) {
+        // Correct any delayed typos
+        ExprResult ExprRes = Actions.CorrectDelayedTyposInExpr(E);
+        if (ExprRes.isInvalid()) {
+            // Handle error
+            Diag(E->getExprLoc(), diag::err_omp_expected_array_alloctraits);
+            return true;
+        }
+
+        // Extract variable and sizes
+        TVMArrayInfo Info;
+        if (!ExtractVarAndSizes(ExprRes.get(), Info, ASTCtx, E->getExprLoc())) {
+            // Handle error
+            Diag(E->getExprLoc(), diag::err_omp_expected_array_alloctraits);
+            return true;
+        }
+
+        // Store the info
+        // Data.VarSizeExprs.push_back({Info.BaseVar, Info.Sizes});
+        Data.VarExprs.push_back(Info.BaseVar);
+        for (Expr *Size : Info.Sizes) {
+                Data.TvmArrSizeExprs.push_back(Size);
+            }
+    }
+
+    // Optional: Debugging outpu
+}
+else if (Kind == OMPC_struct_info) {
+    SmallVector<Expr *, 8> ExprList;
+    Sema &Actions = getActions();
+    ASTContext &ASTCtx = Actions.getASTContext();
+
+    // Parse the list of expressions separated by commas
+    if (ParseExpressionList(ExprList)) {
+        SkipUntil(tok::r_paren, tok::annot_pragma_openmp_end, StopBeforeMatch);
+        return true;
+    }
+    //print ExprList
+    // llvm::errs() << "ExprList: \n";
+    // for (auto E : ExprList) {
+    //     E->dump();
+    // }
+
+    // Process each expression in the list
+    for (Expr *E : ExprList) {
+        // Correct any delayed typos
+        ExprResult ExprRes = Actions.CorrectDelayedTyposInExpr(E);
+        if (ExprRes.isInvalid()) {
+            // Handle error 
+            Diag(E->getExprLoc(), diag::err_omp_expected_struct_allotraits);
+            return true;
+        }
+        // Extract struct information
+        TVMStructInfo StructInfo;
+        
+        
+        if (!ExtractStructInfo(ExprRes.get(), StructInfo, ASTCtx, E->getExprLoc())) {
+            // Handle error 
+            Diag(E->getExprLoc(), diag::err_omp_expected_struct_allotraits);
+            return true;
+        }
+        MemberExpr *Member = dyn_cast<MemberExpr>(E);
+        Data.TvmMemberName.push_back(StructInfo.MemberName);
+        for (Expr *Size : StructInfo.MemberSizes) {
+                Data.TvmArrSizeExprs.push_back(Size);
+        }
+    }
+}
+
+  else if (Kind == OMPC_adjust_args) {
     // Handle adjust-op for adjust_args clause.
     ColonProtectionRAIIObject ColonRAII(*this);
     Data.ExtraModifier = getOpenMPSimpleClauseType(
@@ -4811,7 +5152,7 @@ bool Parser::ParseOpenMPVarList(OpenMPDirectiveKind DKind,
   bool IsComma =
       (Kind != OMPC_reduction && Kind != OMPC_task_reduction &&
        Kind != OMPC_in_reduction && Kind != OMPC_depend &&
-       Kind != OMPC_doacross && Kind != OMPC_map) ||
+       Kind != OMPC_doacross && Kind != OMPC_map && Kind != OMPC_tvm_arr_size && Kind != OMPC_struct_info) ||
       (Kind == OMPC_reduction && !InvalidReductionId) ||
       (Kind == OMPC_map && Data.ExtraModifier != OMPC_MAP_unknown) ||
       (Kind == OMPC_depend && Data.ExtraModifier != OMPC_DEPEND_unknown) ||
@@ -4930,7 +5271,7 @@ bool Parser::ParseOpenMPVarList(OpenMPDirectiveKind DKind,
   // Exit from scope when the iterator is used in depend clause.
   if (HasIterator)
     ExitScope();
-  return (Kind != OMPC_depend && Kind != OMPC_doacross && Kind != OMPC_map &&
+  return (Kind != OMPC_depend && Kind != OMPC_doacross && Kind != OMPC_map && Kind != OMPC_tvm_arr_size && Kind != OMPC_struct_info &&
           Vars.empty()) ||
          (MustHaveTail && !Data.DepModOrTailExpr && StepFound) ||
          InvalidReductionId || IsInvalidMapperModifier || InvalidIterator;
@@ -5003,7 +5344,6 @@ OMPClause *Parser::ParseOpenMPVarListClause(OpenMPDirectiveKind DKind,
 
   if (ParseOpenMPVarList(DKind, Kind, Vars, Data))
     return nullptr;
-
   if (ParseOnly)
     return nullptr;
   OMPVarListLocTy Locs(Loc, LOpen, Data.RLoc);

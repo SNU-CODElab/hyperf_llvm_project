@@ -19,6 +19,8 @@ TEST(Composition, GetLeafConstructs) {
   ASSERT_EQ(L1, (ArrayRef<Directive>{}));
   ArrayRef<Directive> L2 = getLeafConstructs(OMPD_parallel_for);
   ASSERT_EQ(L2, (ArrayRef<Directive>{OMPD_parallel, OMPD_for}));
+  ArrayRef<Directive> L4 = getLeafConstructs(OMPD_tvm);
+  ASSERT_EQ(L4, (ArrayRef<Directive>{OMPD_parallel, OMPD_for}));
   ArrayRef<Directive> L3 = getLeafConstructs(OMPD_parallel_for_simd);
   ASSERT_EQ(L3, (ArrayRef<Directive>{OMPD_parallel, OMPD_for, OMPD_simd}));
 }
@@ -87,6 +89,7 @@ TEST(Composition, IsLeafConstruct) {
   ASSERT_FALSE(isLeafConstruct(OMPD_for_simd));
   ASSERT_FALSE(isLeafConstruct(OMPD_distribute_simd));
   ASSERT_FALSE(isLeafConstruct(OMPD_parallel_for));
+  ASSERT_FALSE(isLeafConstruct(OMPD_tvm));
 }
 
 TEST(Composition, IsCompositeConstruct) {
@@ -105,5 +108,6 @@ TEST(Composition, IsCombinedConstruct) {
   ASSERT_TRUE(isCombinedConstruct(OMPD_parallel_for_simd));
   ASSERT_FALSE(isCombinedConstruct(OMPD_for_simd));
   ASSERT_TRUE(isCombinedConstruct(OMPD_parallel_for));
+  ASSERT_TRUE(isCombinedConstruct(OMPD_tvm));
   ASSERT_FALSE(isCombinedConstruct(OMPD_parallel));
 }

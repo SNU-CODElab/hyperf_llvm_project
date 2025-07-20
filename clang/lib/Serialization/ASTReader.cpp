@@ -10548,6 +10548,12 @@ OMPClause *OMPClauseReader::readClause() {
   case llvm::omp::OMPC_allocate:
     C = OMPAllocateClause::CreateEmpty(Context, Record.readInt());
     break;
+  case llvm::omp::OMPC_tvm_arr_size:
+    C = OMPTvmArrSizeClause::CreateEmpty(Context, Record.readInt());
+    break;
+  case llvm::omp::OMPC_struct_info:
+    C = OMPTvmStructInfoClause::CreateEmpty(Context, Record.readInt());
+    break;
   case llvm::omp::OMPC_nontemporal:
     C = OMPNontemporalClause::CreateEmpty(Context, Record.readInt());
     break;
@@ -11254,6 +11260,56 @@ void OMPClauseReader::VisitOMPAllocateClause(OMPAllocateClause *C) {
   C->setVarRefs(Vars);
 }
 
+void OMPClauseReader::VisitOMPTvmArrSizeClause(OMPTvmArrSizeClause *C) {
+    // '('의 위치를 설정합니다.
+    C->setLParenLoc(Record.readSourceLocation());
+    
+    // ')'의 위치가 필요하다면 아래 주석을 해제하고 적절히 설정하세요.
+    // C->setRParenLoc(Record.readSourceLocation());
+
+    // 변수의 수를 가져옵니다.
+    unsigned NumVars = C->varlist_size();
+
+    // SizeExprs 리스트를 읽어옵니다.
+    SmallVector<Expr *, 16> SizeExprs;
+    SizeExprs.reserve(NumVars);
+    for (unsigned i = 0; i != NumVars; ++i) {
+        SizeExprs.push_back(Record.readSubExpr());
+    }
+    C->setSizeExprs(SizeExprs);
+
+    // 변수 리스트를 읽어옵니다.
+    SmallVector<Expr *, 16> Vars;
+    Vars.reserve(NumVars);
+    for (unsigned i = 0; i != NumVars; ++i) {
+        Vars.push_back(Record.readSubExpr());
+    }
+    C->setVarRefs(Vars);
+}
+void OMPClauseReader::VisitOMPTvmStructInfoClause(OMPTvmStructInfoClause *C) {
+  // '('의 위치를 설정합니다.
+    C->setLParenLoc(Record.readSourceLocation());
+    
+    // 변수의 수를 가져옵니다.
+    unsigned NumMembers = C->varlist_size();
+
+    // SizeExprs 리스트를 읽어옵니다.
+    SmallVector<Expr *, 16> MemberSizes;
+    MemberSizes.reserve(NumMembers);
+    for (unsigned i = 0; i != NumMembers; ++i) {
+        MemberSizes.push_back(Record.readSubExpr());
+    }
+    C->setTvmMemberSizes(MemberSizes);
+
+    // 변수 리스트를 읽어옵니다.
+    SmallVector<Expr *, 16> Vars;
+    Vars.reserve(NumMembers);
+    for (unsigned i = 0; i != NumMembers; ++i) {
+        Vars.push_back(Record.readSubExpr());
+    }
+    C->setVarRefs(Vars);
+
+}
 void OMPClauseReader::VisitOMPNumTeamsClause(OMPNumTeamsClause *C) {
   VisitOMPClauseWithPreInit(C);
   C->setNumTeams(Record.readSubExpr());

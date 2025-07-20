@@ -699,6 +699,12 @@ CXCursor cxcursor::MakeCXCursor(const Stmt *S, const Decl *Parent,
   case Stmt::OMPParallelForDirectiveClass:
     K = CXCursor_OMPParallelForDirective;
     break;
+  case Stmt::OMPAutotuneDirectiveClass:
+    K = CXCursor_OMPAutotuneDirective;
+    break;
+  case Stmt::OMPAutotuneForDirectiveClass:
+    K = CXCursor_OMPAutotuneForDirective;
+    break;
   case Stmt::OMPParallelForSimdDirectiveClass:
     K = CXCursor_OMPParallelForSimdDirective;
     break;

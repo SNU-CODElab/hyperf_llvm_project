@@ -190,6 +190,8 @@ unsigned clang::getOpenMPSimpleClauseType(OpenMPClauseKind Kind, StringRef Str,
   case OMPC_sizes:
   case OMPC_allocator:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_collapse:
   case OMPC_private:
   case OMPC_firstprivate:
@@ -514,6 +516,8 @@ const char *clang::getOpenMPSimpleClauseTypeName(OpenMPClauseKind Kind,
   case OMPC_sizes:
   case OMPC_allocator:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_collapse:
   case OMPC_private:
   case OMPC_firstprivate:
@@ -580,7 +584,7 @@ bool clang::isOpenMPLoopDirective(OpenMPDirectiveKind DKind) {
 bool clang::isOpenMPWorksharingDirective(OpenMPDirectiveKind DKind) {
   return DKind == OMPD_for || DKind == OMPD_for_simd ||
          DKind == OMPD_sections || DKind == OMPD_section ||
-         DKind == OMPD_single || DKind == OMPD_parallel_for ||
+         DKind == OMPD_single || DKind == OMPD_parallel_for || DKind == OMPD_autotune || DKind == OMPD_autotune_for ||
          DKind == OMPD_parallel_for_simd || DKind == OMPD_parallel_sections ||
          DKind == OMPD_target_parallel_for ||
          DKind == OMPD_distribute_parallel_for ||
@@ -604,6 +608,16 @@ bool clang::isOpenMPParallelDirective(OpenMPDirectiveKind DKind) {
     return true;
   return DKind == OMPD_parallel ||
          llvm::is_contained(getLeafConstructs(DKind), OMPD_parallel);
+}
+
+bool clang::isOpenMPAutotuneDirective(OpenMPDirectiveKind DKind) {
+  if (DKind == OMPD_autotune)
+    return true;
+}
+
+bool clang::isOpenMPAutotuneForDirective(OpenMPDirectiveKind DKind) {
+  if (DKind == OMPD_autotune_for)
+    return true;
 }
 
 bool clang::isOpenMPTargetExecutionDirective(OpenMPDirectiveKind DKind) {
@@ -688,7 +702,7 @@ bool clang::isOpenMPLoopTransformationDirective(OpenMPDirectiveKind DKind) {
 }
 
 bool clang::isOpenMPCombinedParallelADirective(OpenMPDirectiveKind DKind) {
-  return DKind == OMPD_parallel_for || DKind == OMPD_parallel_for_simd ||
+  return DKind == OMPD_parallel_for || DKind == OMPD_parallel_for_simd || DKind == OMPD_autotune || DKind == OMPD_autotune_for ||
          DKind == OMPD_parallel_master ||
          DKind == OMPD_parallel_master_taskloop ||
          DKind == OMPD_parallel_master_taskloop_simd ||
@@ -727,6 +741,13 @@ void clang::getOpenMPCaptureRegions(
     CaptureRegions.push_back(OMPD_task);
     CaptureRegions.push_back(OMPD_target);
     CaptureRegions.push_back(OMPD_teams);
+    break;
+  case OMPD_autotune:
+    CaptureRegions.push_back(OMPD_autotune);
+    break;
+  case OMPD_autotune_for:
+    CaptureRegions.push_back(OMPD_autotune_for);
+    // CaptureRegions.push_back(OMPD_for);
     break;
   case OMPD_teams:
   case OMPD_teams_distribute:

@@ -32,7 +32,9 @@ set(LLVM_LINK_COMPONENTS
   TargetParser
   TransformUtils
   )
-
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 # Workaround for MSVC ARM64 performance regression:
 # https://developercommunity.visualstudio.com/t/Compiling-a-specific-code-for-ARM64-with/10444970
 # Since /O1 and /O2 represent a set of optimizations,
@@ -40,7 +42,6 @@ set(LLVM_LINK_COMPONENTS
 if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES Clang
     AND MSVC_VERSION VERSION_GREATER_EQUAL 1932
     AND CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")
-
   string(TOUPPER "${CMAKE_BUILD_TYPE}" uppercase_CMAKE_BUILD_TYPE)
   string(REGEX MATCHALL "/[Oo][12]" opt_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${uppercase_CMAKE_BUILD_TYPE}}")
   if (opt_flags)
@@ -52,6 +53,17 @@ if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES Clang
     set_source_files_properties(CGBuiltin.cpp PROPERTIES COMPILE_OPTIONS "${opt_flags}")
   endif()
 endif()
+
+# TVM 경로 설정
+set(TVM_HOME /root/tvm) # TVM이 설치된 경로로 변경하세요
+include_directories(${TVM_HOME}/include)
+include_directories(${TVM_HOME}/3rdparty/dmlc-core/include)
+include_directories(${TVM_HOME}/3rdparty/dlpack/include)
+include_directories(${TVM_HOME}/3rdparty/rang/include)
+include_directories(${TVM_HOME}/src/target/spirv)
+link_directories(${TVM_HOME}/build)
+
+
 
 add_clang_library(clangCodeGen
   ABIInfo.cpp
@@ -155,3 +167,9 @@ add_clang_library(clangCodeGen
   clangLex
   clangSerialization
   )
+
+# TVM 라이브러리 링크
+target_link_libraries(clangCodeGen PRIVATE
+  ${TVM_HOME}/build/libtvm.so  # TVM 라이브러리 파일 직접 링크
+)
+target_link_libraries(clangCodeGen PRIVATE clangASTMatchers)

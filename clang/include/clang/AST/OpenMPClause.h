@@ -517,6 +517,206 @@ public:
   }
 };
 
+class OMPTvmArrSizeClause final
+    : public OMPVarListClause<OMPTvmArrSizeClause>,
+      private llvm::TrailingObjects<OMPTvmArrSizeClause, Expr *> {
+  friend class OMPClauseReader;
+  friend OMPVarListClause;
+  friend TrailingObjects;
+
+  /// 크기 표현식들의 수
+  unsigned NumSizes = 0;
+
+  /// 절에서 지정된 크기 표현식들
+  Expr **SizeExprs = nullptr;
+
+  /// 변수의 수 \a N을 사용하여 절을 생성합니다.
+  ///
+  /// \param StartLoc 절의 시작 위치.
+  /// \param LParenLoc '('의 위치.
+  /// \param EndLoc 절의 끝 위치.
+  /// \param N 절에 포함된 변수의 수.
+  OMPTvmArrSizeClause(SourceLocation StartLoc, SourceLocation LParenLoc,
+                      SourceLocation EndLoc, unsigned N)
+      : OMPVarListClause<OMPTvmArrSizeClause>(llvm::omp::OMPC_tvm_arr_size,
+                                              StartLoc, LParenLoc, EndLoc, N),
+        NumSizes(N) {}
+
+  /// 빈 절을 생성합니다.
+  ///
+  /// \param N 변수의 수.
+  explicit OMPTvmArrSizeClause(unsigned N)
+      : OMPVarListClause<OMPTvmArrSizeClause>(llvm::omp::OMPC_tvm_arr_size,
+                                              SourceLocation(), SourceLocation(),
+                                              SourceLocation(), N),
+        NumSizes(N) {}
+
+public:
+  /// 변수 리스트 \a VL과 크기 표현식 리스트 \a SEL를 사용하여 절을 생성합니다.
+  ///
+  /// \param C AST 컨텍스트.
+  /// \param StartLoc 절의 시작 위치.
+  /// \param LParenLoc '('의 위치.
+  /// \param EndLoc 절의 끝 위치.
+  /// \param VL 변수들의 표현식 리스트.
+  /// \param SEL 크기 표현식들의 리스트.
+  static OMPTvmArrSizeClause *Create(const ASTContext &C,
+                                     SourceLocation StartLoc,
+                                     SourceLocation LParenLoc,
+                                     SourceLocation EndLoc,
+                                     ArrayRef<Expr *> VL,
+                                     ArrayRef<Expr *> SEL);
+
+  /// \a N개의 변수를 위한 빈 절을 생성합니다.
+  ///
+  /// \param C AST 컨텍스트.
+  /// \param N 변수의 수.
+  static OMPTvmArrSizeClause *CreateEmpty(const ASTContext &C, unsigned N);
+
+  ArrayRef<Expr *> getSizeExprs() const {
+      return ArrayRef<Expr *>(
+          const_cast<Expr **>(getTrailingObjects<Expr *>() + varlist_size()), // 시작 위치
+          NumSizes // 크기
+      );
+  }
+  /// 크기 표현식들을 설정합니다.
+  void setSizeExprs(ArrayRef<Expr *> SEL) {
+    assert(SEL.size() == NumSizes && "Invalid number of size expressions.");
+    Expr **SizeExprs = getTrailingObjects<Expr *>() + varlist_size();
+    std::copy(SEL.begin(), SEL.end(), SizeExprs);
+  }
+
+  using OMPVarListClause<OMPTvmArrSizeClause>::getVarRefs;
+  
+  // 자식 노드들을 반환합니다.
+  child_range children() {
+    auto **Begin = reinterpret_cast<Stmt **>(varlist_begin());
+    return child_range(Begin, Begin + varlist_size() + NumSizes);
+  }
+  const_child_range children() const {
+    auto Children = const_cast<OMPTvmArrSizeClause *>(this)->children();
+    return const_child_range(Children.begin(), Children.end());
+  }
+
+  // 사용된 자식 노드들은 없습니다.
+  child_range used_children() {
+    return child_range(child_iterator(), child_iterator());
+  }
+
+  const_child_range used_children() const {
+    return const_child_range(const_child_iterator(), const_child_iterator());
+  }
+
+  static bool classof(const OMPClause *T) {
+    return T->getClauseKind() == llvm::omp::OMPC_tvm_arr_size;
+  }
+};
+
+class OMPTvmStructInfoClause final
+    : public OMPVarListClause<OMPTvmStructInfoClause>,
+      private llvm::TrailingObjects<OMPTvmStructInfoClause, Expr *> {
+  friend class OMPClauseReader;
+  friend OMPVarListClause;
+  friend TrailingObjects;
+
+  /// 구조체 멤버 이름의 수
+  unsigned NumMembers = 0;
+
+  /// 구조체 멤버에서 지정된 크기 표현식들
+  Expr **SizeExprs = nullptr;
+
+
+  /// 절을 생성합니다.
+  ///
+  /// \param StartLoc 절의 시작 위치.
+  /// \param LParenLoc '('의 위치.
+  /// \param EndLoc 절의 끝 위치.
+  /// \param N 절에 포함된 멤버의 수.
+  OMPTvmStructInfoClause(SourceLocation StartLoc, SourceLocation LParenLoc,
+                      SourceLocation EndLoc, unsigned N)
+      : OMPVarListClause<OMPTvmStructInfoClause>(llvm::omp::OMPC_struct_info,
+                                              StartLoc, LParenLoc, EndLoc, N),
+        NumMembers(N) {}
+
+
+  /// 빈 절을 생성합니다.
+  ///
+  /// \param N 멤버의 수.
+  explicit OMPTvmStructInfoClause(unsigned N)
+      : OMPVarListClause<OMPTvmStructInfoClause>(llvm::omp::OMPC_struct_info,
+                                              SourceLocation(), SourceLocation(),
+                                              SourceLocation(), N),
+        NumMembers(N) {}
+
+public:
+  /// 구조체 이름, 멤버 이름, 타입, 크기 표현식 리스트를 사용하여 절을 생성합니다.
+  ///
+  /// \param C AST 컨텍스트.
+  /// \param StartLoc 절의 시작 위치.
+  /// \param LParenLoc '('의 위치.
+  /// \param EndLoc 절의 끝 위치.
+  /// \param MN  구조체 멤버 이름 표현식 리스트.
+   /// \param MS  구조체 멤버 크기 표현식 리스트.
+  static OMPTvmStructInfoClause *Create(const ASTContext &C,
+                                     SourceLocation StartLoc,
+                                     SourceLocation LParenLoc,
+                                     SourceLocation EndLoc,
+                                     ArrayRef<Expr *> MN,
+                                     ArrayRef<Expr *> MS);
+
+
+  /// \a N개의 멤버를 위한 빈 절을 생성합니다.
+  ///
+  /// \param C AST 컨텍스트.
+  /// \param N 멤버의 수.
+  static OMPTvmStructInfoClause *CreateEmpty(const ASTContext &C, unsigned N);
+
+  /// 멤버 크기 표현식들을 반환합니다.
+  ArrayRef<Expr *> getTvmMemberSizes() const {
+    // return ArrayRef<Expr *>(
+    //       const_cast<Expr **>(getTrailingObjects<Expr *>() + varlist_size()), // 시작 위치
+    //       NumMembers // 크기
+    //   );
+    auto *TrailingStart = getTrailingObjects<Expr *>();
+    assert(TrailingStart && "TrailingObjects not initialized properly.");
+    assert(NumMembers > 0 && "NumMembers must be greater than 0.");
+    return ArrayRef<Expr *>(const_cast<Expr **>(TrailingStart + varlist_size()), NumMembers);
+  }
+
+  /// 멤버 크기 표현식들을 설정합니다.
+  void setTvmMemberSizes(ArrayRef<Expr *> MS) {
+    assert(MS.size() == NumMembers && "Invalid number of member size expressions.");
+    Expr **MemberSizes = getTrailingObjects<Expr *>() + varlist_size();
+    std::copy(MS.begin(), MS.end(), MemberSizes);
+  }
+
+  using OMPVarListClause<OMPTvmStructInfoClause>::getVarRefs;
+  
+  // 자식 노드들을 반환합니다.
+  child_range children() {
+    auto **Begin = reinterpret_cast<Stmt **>(varlist_begin());
+    return child_range(Begin, Begin + varlist_size() + NumMembers ); // 멤버이름 + 멤버크기
+  }
+  const_child_range children() const {
+    auto Children = const_cast<OMPTvmStructInfoClause *>(this)->children();
+    return const_child_range(Children.begin(), Children.end());
+  }
+
+  // 사용된 자식 노드들은 없습니다.
+  child_range used_children() {
+    return child_range(child_iterator(), child_iterator());
+  }
+
+  const_child_range used_children() const {
+    return const_child_range(const_child_iterator(), const_child_iterator());
+  }
+
+
+  static bool classof(const OMPClause *T) {
+    return T->getClauseKind() == llvm::omp::OMPC_struct_info;
+  }
+};
+
 /// This represents 'if' clause in the '#pragma omp ...' directive.
 ///
 /// \code
@@ -9091,7 +9291,6 @@ public:
     }
     llvm_unreachable("Incorrect RegionKind specified for directive.");
   }
-
   /// Get innermost captured statement for the construct.
   CapturedStmt *
   getInnermostCapturedStmt(ArrayRef<OpenMPDirectiveKind> CaptureRegions) {

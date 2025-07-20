@@ -4215,6 +4215,8 @@ void SemaOpenMP::ActOnOpenMPRegionStart(OpenMPDirectiveKind DKind,
   switch (DKind) {
   case OMPD_parallel:
   case OMPD_parallel_for:
+  case OMPD_autotune:
+  case OMPD_autotune_for:
   case OMPD_parallel_for_simd:
   case OMPD_parallel_sections:
   case OMPD_parallel_master:
@@ -5135,7 +5137,7 @@ static bool checkNestingOfRegions(Sema &SemaRef, const DSAStackTy *Stack,
              (ParentRegion == OMPD_parallel ||
               ParentRegion == OMPD_target_parallel)) ||
             (CancelRegion == OMPD_for &&
-             (ParentRegion == OMPD_for || ParentRegion == OMPD_parallel_for ||
+             (ParentRegion == OMPD_for || ParentRegion == OMPD_parallel_for || ParentRegion == OMPD_autotune|| ParentRegion == OMPD_autotune_for||
               ParentRegion == OMPD_target_parallel_for ||
               ParentRegion == OMPD_distribute_parallel_for ||
               ParentRegion == OMPD_teams_distribute_parallel_for ||
@@ -5247,7 +5249,7 @@ static bool checkNestingOfRegions(Sema &SemaRef, const DSAStackTy *Stack,
       NestingProhibited =
           SemaRef.LangOpts.OpenMP < 50 ||
           (ParentRegion != OMPD_simd && ParentRegion != OMPD_for &&
-           ParentRegion != OMPD_for_simd && ParentRegion != OMPD_parallel_for &&
+           ParentRegion != OMPD_for_simd && ParentRegion != OMPD_parallel_for && ParentRegion != OMPD_autotune && ParentRegion != OMPD_autotune_for &&
            ParentRegion != OMPD_parallel_for_simd);
       OrphanSeen = ParentRegion == OMPD_unknown;
       Recommend = ShouldBeInLoopSimdRegion;
@@ -6587,6 +6589,15 @@ StmtResult SemaOpenMP::ActOnOpenMPExecutableDirective(
                                           EndLoc, VarsWithInheritedDSA);
     AllowedNameModifiers.push_back(OMPD_parallel);
     break;
+
+  case OMPD_autotune:
+    Res = ActOnOpenMPAutotuneDirective(ClausesWithImplicit, AStmt, StartLoc,
+                                          EndLoc, VarsWithInheritedDSA);
+    break;
+  case OMPD_autotune_for:
+    Res = ActOnOpenMPAutotuneForDirective(ClausesWithImplicit, AStmt, StartLoc,
+                                          EndLoc, VarsWithInheritedDSA);
+    break;
   case OMPD_parallel_for_simd:
     Res = ActOnOpenMPParallelForSimdDirective(
         ClausesWithImplicit, AStmt, StartLoc, EndLoc, VarsWithInheritedDSA);
@@ -6993,6 +7004,8 @@ StmtResult SemaOpenMP::ActOnOpenMPExecutableDirective(
       case OMPC_untied:
       case OMPC_mergeable:
       case OMPC_allocate:
+      case OMPC_tvm_arr_size:
+      case OMPC_struct_info:
       case OMPC_read:
       case OMPC_write:
       case OMPC_update:
@@ -11302,6 +11315,95 @@ StmtResult SemaOpenMP::ActOnOpenMPParallelForDirective(
 
   SemaRef.setFunctionHasBranchProtectedScope();
   return OMPParallelForDirective::Create(
+      getASTContext(), StartLoc, EndLoc, NestedLoopCount, Clauses, AStmt, B,
+      DSAStack->getTaskgroupReductionRef(), DSAStack->isCancelRegion());
+}
+
+
+StmtResult SemaOpenMP::ActOnOpenMPAutotuneDirective(
+    ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
+    SourceLocation EndLoc, VarsWithInheritedDSAType &VarsWithImplicitDSA) {
+  if (!AStmt)
+    return StmtError();
+
+  auto *CS = cast<CapturedStmt>(AStmt);
+  // 1.2.2 OpenMP Language Terminology
+  // Structured block - An executable statement with a single entry at the
+  // top and a single exit at the bottom.
+  // The point of exit cannot be a branch out of the structured block.
+  // longjmp() and throw() must not violate the entry/exit criteria.
+  CS->getCapturedDecl()->setNothrow();
+  OMPLoopBasedDirective::HelperExprs B;
+  // In presence of clause 'collapse' or 'ordered' with number of loops, it will
+  // define the nested loops number.
+  unsigned NestedLoopCount =
+      checkOpenMPLoop(OMPD_autotune, getCollapseNumberExpr(Clauses),
+                      getOrderedNumberExpr(Clauses), AStmt, SemaRef, *DSAStack,
+                      VarsWithImplicitDSA, B);
+  if (NestedLoopCount == 0)
+    return StmtError();
+
+  assert((SemaRef.CurContext->isDependentContext() || B.builtAll()) &&
+         "omp autotune loop exprs were not built");
+
+  if (!SemaRef.CurContext->isDependentContext()) {
+    // Finalize the clauses that need pre-built expressions for CodeGen.
+    for (OMPClause *C : Clauses) {
+      if (auto *LC = dyn_cast<OMPLinearClause>(C))
+        if (FinishOpenMPLinearClause(*LC, cast<DeclRefExpr>(B.IterationVarRef),
+                                     B.NumIterations, SemaRef,
+                                     SemaRef.getCurScope(), DSAStack))
+          return StmtError();
+    }
+  }
+
+  SemaRef.setFunctionHasBranchProtectedScope();
+  return OMPAutotuneDirective::Create(
+      getASTContext(), StartLoc, EndLoc, NestedLoopCount, Clauses, AStmt, B,
+      DSAStack->getTaskgroupReductionRef(), DSAStack->isCancelRegion());
+}
+
+
+
+StmtResult SemaOpenMP::ActOnOpenMPAutotuneForDirective(
+    ArrayRef<OMPClause *> Clauses, Stmt *AStmt, SourceLocation StartLoc,
+    SourceLocation EndLoc, VarsWithInheritedDSAType &VarsWithImplicitDSA) {
+  if (!AStmt)
+    return StmtError();
+
+  auto *CS = cast<CapturedStmt>(AStmt);
+  // 1.2.2 OpenMP Language Terminology
+  // Structured block - An executable statement with a single entry at the
+  // top and a single exit at the bottom.
+  // The point of exit cannot be a branch out of the structured block.
+  // longjmp() and throw() must not violate the entry/exit criteria.
+  CS->getCapturedDecl()->setNothrow();
+  OMPLoopBasedDirective::HelperExprs B;
+  // In presence of clause 'collapse' or 'ordered' with number of loops, it will
+  // define the nested loops number.
+  unsigned NestedLoopCount =
+      checkOpenMPLoop(OMPD_autotune_for, getCollapseNumberExpr(Clauses),
+                      getOrderedNumberExpr(Clauses), AStmt, SemaRef, *DSAStack,
+                      VarsWithImplicitDSA, B);
+  if (NestedLoopCount == 0)
+    return StmtError();
+
+  assert((SemaRef.CurContext->isDependentContext() || B.builtAll()) &&
+         "omp autotune for loop exprs were not built");
+
+  if (!SemaRef.CurContext->isDependentContext()) {
+    // Finalize the clauses that need pre-built expressions for CodeGen.
+    for (OMPClause *C : Clauses) {
+      if (auto *LC = dyn_cast<OMPLinearClause>(C))
+        if (FinishOpenMPLinearClause(*LC, cast<DeclRefExpr>(B.IterationVarRef),
+                                     B.NumIterations, SemaRef,
+                                     SemaRef.getCurScope(), DSAStack))
+          return StmtError();
+    }
+  }
+
+  SemaRef.setFunctionHasBranchProtectedScope();
+  return OMPAutotuneForDirective::Create(
       getASTContext(), StartLoc, EndLoc, NestedLoopCount, Clauses, AStmt, B,
       DSAStack->getTaskgroupReductionRef(), DSAStack->isCancelRegion());
 }
@@ -15840,6 +15942,8 @@ OMPClause *SemaOpenMP::ActOnOpenMPSingleExprClause(OpenMPClauseKind Kind,
   case OMPC_threadprivate:
   case OMPC_sizes:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_flush:
   case OMPC_read:
   case OMPC_write:
@@ -16017,6 +16121,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_loop:
     case OMPD_target:
     case OMPD_target_teams:
@@ -16093,6 +16199,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_parallel_loop:
     case OMPD_distribute_parallel_for:
@@ -16209,6 +16317,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_parallel_loop:
     case OMPD_target:
@@ -16307,6 +16417,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_parallel_loop:
     case OMPD_threadprivate:
@@ -16355,6 +16467,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
   case OMPC_schedule:
     switch (DKind) {
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_distribute_parallel_for:
     case OMPD_distribute_parallel_for_simd:
@@ -16463,6 +16577,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
       // Do not capture dist_schedule-clause expressions.
       break;
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_target_parallel_for_simd:
     case OMPD_target_parallel_for:
@@ -16604,6 +16720,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_threadprivate:
     case OMPD_allocate:
@@ -16696,6 +16814,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
     case OMPD_parallel_masked:
     case OMPD_parallel_sections:
     case OMPD_parallel_for:
+    case OMPD_autotune:
+    case OMPD_autotune_for:
     case OMPD_parallel_for_simd:
     case OMPD_threadprivate:
     case OMPD_allocate:
@@ -16790,6 +16910,8 @@ static OpenMPDirectiveKind getOpenMPCaptureRegionForClause(
   case OMPC_mergeable:
   case OMPC_threadprivate:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_flush:
   case OMPC_depobj:
   case OMPC_read:
@@ -17285,6 +17407,8 @@ OMPClause *SemaOpenMP::ActOnOpenMPSimpleClause(
   case OMPC_mergeable:
   case OMPC_threadprivate:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_flush:
   case OMPC_depobj:
   case OMPC_read:
@@ -17722,6 +17846,8 @@ OMPClause *SemaOpenMP::ActOnOpenMPSingleExprWithArgClause(
   case OMPC_mergeable:
   case OMPC_threadprivate:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_flush:
   case OMPC_depobj:
   case OMPC_read:
@@ -18001,6 +18127,8 @@ OMPClause *SemaOpenMP::ActOnOpenMPClause(OpenMPClauseKind Kind,
   case OMPC_proc_bind:
   case OMPC_threadprivate:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_flush:
   case OMPC_depobj:
   case OMPC_depend:
@@ -18460,6 +18588,8 @@ OMPClause *SemaOpenMP::ActOnOpenMPVarListClause(OpenMPClauseKind Kind,
   int ExtraModifier = Data.ExtraModifier;
   SourceLocation ExtraModifierLoc = Data.ExtraModifierLoc;
   SourceLocation ColonLoc = Data.ColonLoc;
+  llvm::errs() << "Clause Kind: " << getOpenMPClauseName(Kind) << "\n";
+
   switch (Kind) {
   case OMPC_private:
     Res = ActOnOpenMPPrivateClause(VarList, StartLoc, LParenLoc, EndLoc);
@@ -18560,6 +18690,14 @@ OMPClause *SemaOpenMP::ActOnOpenMPVarListClause(OpenMPClauseKind Kind,
   case OMPC_allocate:
     Res = ActOnOpenMPAllocateClause(Data.DepModOrTailExpr, VarList, StartLoc,
                                     LParenLoc, ColonLoc, EndLoc);
+    break;
+  case OMPC_tvm_arr_size:
+    Res = ActOnOpenMPTvmArrSizeClause(Data.VarExprs, Data.TvmArrSizeExprs,
+                                      StartLoc, LParenLoc, EndLoc);
+    break;
+  case OMPC_struct_info:
+    Res = ActOnOpenMPTvmStructInfoClause(Data.TvmMemberName, Data.TvmArrSizeExprs, 
+                                        StartLoc, LParenLoc, EndLoc);
     break;
   case OMPC_nontemporal:
     Res = ActOnOpenMPNontemporalClause(VarList, StartLoc, LParenLoc, EndLoc);
@@ -20008,9 +20146,12 @@ static bool actOnOMPReductionKindClause(
       //  worksharing regions arising from the worksharing construct bind.
       if (isOpenMPWorksharingDirective(CurrDir) &&
           !isOpenMPParallelDirective(CurrDir) &&
+          !isOpenMPAutotuneDirective(CurrDir) &&
+          !isOpenMPAutotuneForDirective(CurrDir) &&
           !isOpenMPTeamsDirective(CurrDir)) {
         DVar = Stack->getImplicitDSA(D, true);
         if (DVar.CKind != OMPC_shared) {
+          llvm::errs() << "Variable Data Sharing Attribute:\n";
           S.Diag(ELoc, diag::err_omp_required_access)
               << getOpenMPClauseName(OMPC_reduction)
               << getOpenMPClauseName(OMPC_shared);
@@ -20530,18 +20671,20 @@ OMPClause *SemaOpenMP::ActOnOpenMPReductionClause(
        DSAStack->getCurrentDirective() != OMPD_for_simd &&
        DSAStack->getCurrentDirective() != OMPD_simd &&
        DSAStack->getCurrentDirective() != OMPD_parallel_for &&
+       DSAStack->getCurrentDirective() != OMPD_autotune &&
+       DSAStack->getCurrentDirective() != OMPD_autotune_for &&
        DSAStack->getCurrentDirective() != OMPD_parallel_for_simd)) {
     Diag(ModifierLoc, diag::err_omp_wrong_inscan_reduction);
     return nullptr;
   }
-
+  llvm::errs() << "ActOnOpenMPReductionClause\n";
   ReductionData RD(VarList.size(), Modifier);
   if (actOnOMPReductionKindClause(SemaRef, DSAStack, OMPC_reduction, VarList,
                                   StartLoc, LParenLoc, ColonLoc, EndLoc,
                                   ReductionIdScopeSpec, ReductionId,
                                   UnresolvedReductions, RD))
     return nullptr;
-
+  llvm::errs() << "ActOnOpenMPReductionClause\n";
   return OMPReductionClause::Create(
       getASTContext(), StartLoc, LParenLoc, ModifierLoc, ColonLoc, EndLoc,
       Modifier, RD.Vars,
@@ -23684,7 +23827,6 @@ NamedDecl *SemaOpenMP::lookupOpenMPDeclareTargetName(
   SemaRef.LookupParsedName(Lookup, CurScope, &ScopeSpec,
                            /*ObjectType=*/QualType(),
                            /*AllowBuiltinCreation=*/true);
-
   if (Lookup.isAmbiguous())
     return nullptr;
   Lookup.suppressDiagnostics();
@@ -24389,6 +24531,75 @@ OMPClause *SemaOpenMP::ActOnOpenMPAllocateClause(
     DSAStack->addInnerAllocatorExpr(Allocator);
   return OMPAllocateClause::Create(getASTContext(), StartLoc, LParenLoc,
                                    Allocator, ColonLoc, EndLoc, Vars);
+}
+OMPClause *SemaOpenMP::ActOnOpenMPTvmArrSizeClause(ArrayRef<Expr *> VarExprs,
+                                             ArrayRef<Expr *> SizeExprs,
+                                             SourceLocation StartLoc,
+                                             SourceLocation LParenLoc,
+                                             SourceLocation EndLoc) {
+    ASTContext &Context = getASTContext();
+
+    // 변수와 사이즈 표현식의 수가 동일한지 확인
+    if (VarExprs.size() != SizeExprs.size()) {
+        Diag(StartLoc, diag::err_omp_mismatched_var_and_size);
+        return nullptr;
+    }
+
+    // 변수와 사이즈 표현식을 저장할 벡터
+    SmallVector<std::pair<Expr *, Expr *>, 8> VarSizePairs;
+
+    for (unsigned i = 0, e = VarExprs.size(); i != e; ++i) {
+        Expr *VarExpr = VarExprs[i];
+        Expr *SizeExpr = SizeExprs[i];
+
+        // 변수 검증
+        VarExpr = SemaRef.DefaultLvalueConversion(VarExpr).get();
+        if (!VarExpr || !isa<DeclRefExpr>(VarExpr->IgnoreParenImpCasts())) {
+            Diag(VarExpr->getExprLoc(), diag::err_omp_expected_var_arg)
+                << VarExpr->getSourceRange();
+            return nullptr;
+        }
+
+        // 사이즈 검증
+        if (!SizeExpr->isTypeDependent() && !SizeExpr->isValueDependent()) {
+            QualType SizeType = SizeExpr->getType();
+            //check initlist
+            if (!isa<InitListExpr>(SizeExpr)) {
+                Diag(SizeExpr->getExprLoc(), diag::err_omp_expected_int_param)
+                    << SizeExpr->getSourceRange();
+                return nullptr;
+            }
+            // if (!SizeType->isIntegralType(Context)) {
+            //     Diag(SizeExpr->getExprLoc(), diag::err_omp_expected_int_param)
+            //         << SizeExpr->getSourceRange();
+            //     return nullptr;
+            // }
+        }
+
+        VarSizePairs.push_back(std::make_pair(VarExpr, SizeExpr));
+    }
+
+    // OMPTvmArrSizeClause 생성
+    return OMPTvmArrSizeClause::Create(Context, StartLoc, LParenLoc, EndLoc, VarExprs, SizeExprs);
+
+}
+
+OMPClause *SemaOpenMP::ActOnOpenMPTvmStructInfoClause(
+                                                      ArrayRef<Expr *> TvmMemberName,
+                                                      ArrayRef<Expr *> SizeExprs,
+                                                      SourceLocation StartLoc,
+                                                      SourceLocation LParenLoc,
+                                                      SourceLocation EndLoc) 
+{
+    ASTContext &Context = getASTContext();
+    // 변수와 사이즈 표현식의 수가 동일한지 확인
+    if (TvmMemberName.size() != SizeExprs.size()) {
+        Diag(StartLoc, diag::err_omp_mismatched_struct_var_and_size);
+        return nullptr;
+    }
+    // OMPTvmStructInfoClause 생성
+    return OMPTvmStructInfoClause::Create(Context, StartLoc, LParenLoc, EndLoc, TvmMemberName, SizeExprs);
+
 }
 
 OMPClause *SemaOpenMP::ActOnOpenMPNontemporalClause(ArrayRef<Expr *> VarList,

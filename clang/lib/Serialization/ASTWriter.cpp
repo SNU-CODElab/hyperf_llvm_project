@@ -7446,6 +7446,39 @@ void OMPClauseWriter::VisitOMPAllocateClause(OMPAllocateClause *C) {
     Record.AddStmt(VE);
 }
 
+
+void OMPClauseWriter::VisitOMPTvmArrSizeClause(OMPTvmArrSizeClause *C) {
+    Record.AddSourceLocation(C->getLParenLoc());
+    // Record.AddSourceLocation(C->getRParenLoc());
+
+    // SizeExpr들을 개별적으로 기록합니다.
+    for (Expr *SE : C->getSizeExprs()) {
+        Record.AddStmt(SE);
+    }
+
+    unsigned NumVars = C->varlist_size();
+    Record.push_back(NumVars);
+    
+    for (Expr *VE : C->varlists()) {
+        Record.AddStmt(VE);
+    }
+}
+void OMPClauseWriter::VisitOMPTvmStructInfoClause(OMPTvmStructInfoClause *C){
+    Record.AddSourceLocation(C->getLParenLoc());
+
+    // 멤버 크기 저장
+    for(Expr* size : C->getTvmMemberSizes())
+        Record.AddStmt(size);
+
+    unsigned NumMembers = C->varlist_size();
+    Record.push_back(NumMembers);
+    
+    for (Expr *MN : C->varlists()) {
+        Record.AddStmt(MN);
+    }
+}
+
+
 void OMPClauseWriter::VisitOMPNumTeamsClause(OMPNumTeamsClause *C) {
   VisitOMPClauseWithPreInit(C);
   Record.AddStmt(C->getNumTeams());

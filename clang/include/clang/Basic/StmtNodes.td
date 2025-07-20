@@ -237,6 +237,8 @@ def OMPSingleDirective : StmtNode<OMPExecutableDirective>;
 def OMPMasterDirective : StmtNode<OMPExecutableDirective>;
 def OMPCriticalDirective : StmtNode<OMPExecutableDirective>;
 def OMPParallelForDirective : StmtNode<OMPLoopDirective>;
+def OMPAutotuneDirective : StmtNode<OMPLoopDirective>; //juseong
+def OMPAutotuneForDirective : StmtNode<OMPLoopDirective>; //juseong
 def OMPParallelForSimdDirective : StmtNode<OMPLoopDirective>;
 def OMPParallelMasterDirective : StmtNode<OMPExecutableDirective>;
 def OMPParallelSectionsDirective : StmtNode<OMPExecutableDirective>;

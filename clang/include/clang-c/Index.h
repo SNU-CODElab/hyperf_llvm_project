@@ -1874,6 +1874,13 @@ enum CXCursorKind {
    */
   CXCursor_OMPParallelForDirective = 238,
 
+  /** OpenMP parallel for directive.
+   */
+  CXCursor_OMPAutotuneDirective = 307,
+
+
+  CXCursor_OMPAutotuneForDirective = 308,
+
   /** OpenMP parallel sections directive.
    */
   CXCursor_OMPParallelSectionsDirective = 239,

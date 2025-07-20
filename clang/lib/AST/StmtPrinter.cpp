@@ -813,6 +813,16 @@ void StmtPrinter::VisitOMPParallelForDirective(OMPParallelForDirective *Node) {
   PrintOMPExecutableDirective(Node);
 }
 
+void StmtPrinter::VisitOMPAutotuneDirective(OMPAutotuneDirective *Node) {
+  Indent() << "#pragma omp autotune";
+  PrintOMPExecutableDirective(Node);
+}
+
+void StmtPrinter::VisitOMPAutotuneForDirective(OMPAutotuneForDirective *Node) {
+  Indent() << "#pragma omp autotune for";
+  PrintOMPExecutableDirective(Node);
+}
+
 void StmtPrinter::VisitOMPParallelForSimdDirective(
     OMPParallelForSimdDirective *Node) {
   Indent() << "#pragma omp parallel for simd";

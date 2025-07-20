@@ -3050,6 +3050,12 @@ DEF_TRAVERSE_STMT(OMPCriticalDirective, {
 DEF_TRAVERSE_STMT(OMPParallelForDirective,
                   { TRY_TO(TraverseOMPExecutableDirective(S)); })
 
+DEF_TRAVERSE_STMT(OMPAutotuneDirective,
+                  { TRY_TO(TraverseOMPExecutableDirective(S)); })
+
+DEF_TRAVERSE_STMT(OMPAutotuneForDirective,
+                  { TRY_TO(TraverseOMPExecutableDirective(S)); })
+
 DEF_TRAVERSE_STMT(OMPParallelForSimdDirective,
                   { TRY_TO(TraverseOMPExecutableDirective(S)); })
 
@@ -3271,6 +3277,39 @@ bool RecursiveASTVisitor<Derived>::VisitOMPAllocateClause(OMPAllocateClause *C) 
   TRY_TO(VisitOMPClauseList(C));
   return true;
 }
+
+template <typename Derived>
+bool RecursiveASTVisitor<Derived>::VisitOMPTvmArrSizeClause(OMPTvmArrSizeClause *C) {
+  // if (!getDerived().shouldTraversePostOrder()) {
+    // TRY_TO(TraverseOMPClause(C));
+  // }
+  // 변수 목록 순회
+  //dumpStmt(C->varlists());
+  
+  for (Expr *E : C->getVarRefs()) {
+    TRY_TO(TraverseStmt(E));
+  }
+  // 크기 표현식 목록 순회
+  for (Expr *E : C->getSizeExprs()) {
+    TRY_TO(TraverseStmt(E));
+  }
+  return true;
+}
+
+
+template <typename Derived>
+bool RecursiveASTVisitor<Derived>::VisitOMPTvmStructInfoClause(OMPTvmStructInfoClause *C) {
+    // 변수 목록 순회
+    for (Expr *E : C->getVarRefs()) {
+      TRY_TO(TraverseStmt(E));
+    }
+    // 크기 표현식 목록 순회
+    for (Expr *E : C->getTvmMemberSizes()) {
+      TRY_TO(TraverseStmt(E));
+    }
+    return true;
+}
+
 
 template <typename Derived>
 bool RecursiveASTVisitor<Derived>::VisitOMPIfClause(OMPIfClause *C) {

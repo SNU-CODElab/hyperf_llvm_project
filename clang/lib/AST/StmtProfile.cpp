@@ -842,6 +842,23 @@ void OMPClauseProfiler::VisitOMPAllocateClause(const OMPAllocateClause *C) {
     Profiler->VisitStmt(Allocator);
   VisitOMPClauseList(C);
 }
+void OMPClauseProfiler::VisitOMPTvmArrSizeClause(const OMPTvmArrSizeClause *C) {
+  // SizeExpr를 프로파일링합니다.
+  for (auto *E : C->getSizeExprs())
+    Profiler->VisitStmt(E);
+  // 변수 리스트를 프로파일링합니다.
+  VisitOMPClauseList(C);
+}
+
+void OMPClauseProfiler::VisitOMPTvmStructInfoClause(const OMPTvmStructInfoClause *C) {
+
+  for (auto *E : C->getTvmMemberSizes())
+    Profiler->VisitStmt(E);
+
+  // 변수 리스트를 프로파일링합니다.
+  VisitOMPClauseList(C);
+}
+
 void OMPClauseProfiler::VisitOMPNumTeamsClause(const OMPNumTeamsClause *C) {
   VistOMPClauseWithPreInit(C);
   if (C->getNumTeams())
@@ -1022,6 +1039,18 @@ void
 StmtProfiler::VisitOMPParallelForDirective(const OMPParallelForDirective *S) {
   VisitOMPLoopDirective(S);
 }
+
+void
+StmtProfiler::VisitOMPAutotuneDirective(const OMPAutotuneDirective *S) {
+  VisitOMPLoopDirective(S);
+}
+
+void
+StmtProfiler::VisitOMPAutotuneForDirective(const OMPAutotuneForDirective *S) {
+  VisitOMPLoopDirective(S);
+}
+
+
 
 void StmtProfiler::VisitOMPParallelForSimdDirective(
     const OMPParallelForSimdDirective *S) {

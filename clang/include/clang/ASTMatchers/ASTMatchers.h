@@ -8752,6 +8752,7 @@ AST_MATCHER(OMPDefaultClause, isFirstPrivateKind) {
 /// \code
 ///   #pragma omp parallel
 ///   #pragma omp parallel for
+///   #pragma omp tvm
 ///   #pragma omp          for
 /// \endcode
 ///

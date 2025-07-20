@@ -1473,6 +1473,8 @@ CanThrowResult Sema::canThrow(const Stmt *S) {
   case Stmt::OMPCanonicalLoopClass:
   case Stmt::OMPParallelDirectiveClass:
   case Stmt::OMPParallelForDirectiveClass:
+  case Stmt::OMPAutotuneDirectiveClass: //juseong
+  case Stmt::OMPAutotuneForDirectiveClass: //juseong
   case Stmt::OMPParallelForSimdDirectiveClass:
   case Stmt::OMPParallelMasterDirectiveClass:
   case Stmt::OMPParallelMaskedDirectiveClass:

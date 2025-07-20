@@ -266,6 +266,20 @@ bool isOpenMPParallelDirective(OpenMPDirectiveKind DKind);
 /// \return true - the directive is a target code offload directive like
 /// 'omp target', 'omp target parallel', 'omp target xxx'
 /// otherwise - false.
+bool isOpenMPAutotuneDirective(OpenMPDirectiveKind DKind);
+
+/// Checks if the specified directive is a target code offload directive.
+/// \param DKind Specified directive.
+/// \return true - the directive is a target code offload directive like
+/// 'omp target', 'omp target parallel', 'omp target xxx'
+/// otherwise - false.
+bool isOpenMPAutotuneForDirective(OpenMPDirectiveKind DKind);
+
+/// Checks if the specified directive is a target code offload directive.
+/// \param DKind Specified directive.
+/// \return true - the directive is a target code offload directive like
+/// 'omp target', 'omp target parallel', 'omp target xxx'
+/// otherwise - false.
 bool isOpenMPTargetExecutionDirective(OpenMPDirectiveKind DKind);
 
 /// Checks if the specified directive is a target data offload directive.

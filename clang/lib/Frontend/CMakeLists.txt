@@ -7,7 +7,19 @@ set(LLVM_LINK_COMPONENTS
   ProfileData
   Support
   TargetParser
-  )
+  # MC
+  # MCParser
+  # AsmParser
+  # AsmPrinter
+  # SelectionDAG
+  # CodeGen
+  # X86AsmParser
+  # X86AsmPrinter
+  # X86CodeGen
+  # X86Desc
+  # X86Info
+  # X86Utils
+)
 
 add_clang_library(clangFrontend
   ASTConsumers.cpp
@@ -51,10 +63,11 @@ add_clang_library(clangFrontend
   clangAPINotes
   clangAST
   clangBasic
+  # clangCodeGen       # 추가된 라이브러리
   clangDriver
   clangEdit
   clangLex
   clangParse
   clangSema
   clangSerialization
-  )
+  ) 

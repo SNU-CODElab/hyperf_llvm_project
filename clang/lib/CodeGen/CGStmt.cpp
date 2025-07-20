@@ -246,6 +246,13 @@ void CodeGenFunction::EmitStmt(const Stmt *S, ArrayRef<const Attr *> Attrs) {
   case Stmt::OMPParallelForDirectiveClass:
     EmitOMPParallelForDirective(cast<OMPParallelForDirective>(*S));
     break;
+  //Juseong
+  case Stmt::OMPAutotuneDirectiveClass:
+    EmitOMPAutotuneDirective(cast<OMPAutotuneDirective>(*S));
+    break;
+  case Stmt::OMPAutotuneForDirectiveClass:
+    EmitOMPAutotuneForDirective(cast<OMPAutotuneForDirective>(*S));
+    break;
   case Stmt::OMPParallelForSimdDirectiveClass:
     EmitOMPParallelForSimdDirective(cast<OMPParallelForSimdDirective>(*S));
     break;

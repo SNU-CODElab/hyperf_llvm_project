@@ -347,6 +347,14 @@ def OMPC_Allocate : Clause<"allocate"> {
   let clangClass = "OMPAllocateClause";
   let flangClass = "OmpAllocateClause";
 }
+def OMPC_tvm_arr_size : Clause<"tvm_arr_size"> {
+  let clangClass = "OMPTvmArrSizeClause";
+}
+
+def OMPC_struct_info : Clause<"struct_info"> {
+  let clangClass = "OMPTvmStructInfoClause";
+}
+
 def OMPC_NonTemporal : Clause<"nontemporal"> {
   let clangClass = "OMPNontemporalClause";
   let flangClass = "Name";
@@ -914,6 +922,30 @@ def OMP_ParallelFor : Directive<"parallel for"> {
   ];
   let leafConstructs = [OMP_Parallel, OMP_For];
 }
+
+def OMP_Autotune : Directive<"autotune"> {
+  let allowedClauses = [
+    VersionedClause<OMPC_tvm_arr_size>,
+    VersionedClause<OMPC_Schedule>,
+    VersionedClause<OMPC_struct_info>,
+    VersionedClause<OMPC_Reduction>,
+    VersionedClause<OMPC_Private>,
+  ];
+  let association = AS_Loop;
+}
+
+def OMP_AutotuneFor : Directive<"autotune for"> {
+  let allowedClauses = [
+    VersionedClause<OMPC_tvm_arr_size>,
+    VersionedClause<OMPC_Schedule>,
+    VersionedClause<OMPC_struct_info>,
+    VersionedClause<OMPC_Reduction>,
+    VersionedClause<OMPC_Private>,
+    VersionedClause<OMPC_Map>,
+  ];
+  let leafConstructs = [OMP_Autotune, OMP_For];
+}
+
 def OMP_ParallelDo : Directive<"parallel do"> {
   let allowedClauses = [
     VersionedClause<OMPC_Default>,

@@ -1523,6 +1523,8 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
     // copy-constructors.
     emitImplicitAssignmentOperatorBody(Args);
   } else if (Body) {
+    // llvm::errs() << "Function: " << FD->getName() << "\n";
+    // Body->dump();
     EmitFunctionBody(Body);
   } else
     llvm_unreachable("no definition for emitted function");

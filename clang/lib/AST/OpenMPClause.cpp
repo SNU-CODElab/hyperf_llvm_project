@@ -112,6 +112,8 @@ const OMPClauseWithPreInit *OMPClauseWithPreInit::get(const OMPClause *C) {
   case OMPC_sizes:
   case OMPC_allocator:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_collapse:
   case OMPC_private:
   case OMPC_shared:
@@ -210,6 +212,8 @@ const OMPClauseWithPostUpdate *OMPClauseWithPostUpdate::get(const OMPClause *C) 
   case OMPC_sizes:
   case OMPC_allocator:
   case OMPC_allocate:
+  case OMPC_tvm_arr_size:
+  case OMPC_struct_info:
   case OMPC_collapse:
   case OMPC_private:
   case OMPC_shared:
@@ -1018,6 +1022,48 @@ OMPAllocateClause *OMPAllocateClause::CreateEmpty(const ASTContext &C,
                                                   unsigned N) {
   void *Mem = C.Allocate(totalSizeToAlloc<Expr *>(N));
   return new (Mem) OMPAllocateClause(N);
+}
+
+OMPTvmArrSizeClause *OMPTvmArrSizeClause::Create(const ASTContext &C,
+                                                 SourceLocation StartLoc,
+                                                 SourceLocation LParenLoc,
+                                                 SourceLocation EndLoc,
+                                                 ArrayRef<Expr *> VL,
+                                                 ArrayRef<Expr *> SEL) {
+  assert(VL.size() == SEL.size() && "Number of variables and sizes must be the same.");
+  unsigned NumVars = VL.size();
+  void *Mem = C.Allocate(totalSizeToAlloc<Expr *>(VL.size() + SEL.size()));
+  auto *Clause = new (Mem) OMPTvmArrSizeClause(StartLoc, LParenLoc, EndLoc, NumVars);
+  Clause->setVarRefs(VL);
+  Clause->setSizeExprs(SEL);
+  return Clause;
+}
+
+OMPTvmArrSizeClause *OMPTvmArrSizeClause::CreateEmpty(const ASTContext &C, unsigned N) {
+  void *Mem = C.Allocate(totalSizeToAlloc<Expr *>(N * 2));
+  return new (Mem) OMPTvmArrSizeClause(N);
+}
+
+OMPTvmStructInfoClause *OMPTvmStructInfoClause::Create(const ASTContext &C, 
+                                                       SourceLocation StartLoc, 
+                                                       SourceLocation LParenLoc,
+                                                       SourceLocation EndLoc, 
+                                                       ArrayRef<Expr *> MN, 
+                                                      //  ArrayRef<QualType> MT,
+                                                       ArrayRef<Expr *> MS) {
+  assert(MN.size() == MS.size() && "Number of member names and sizes must be the same.");
+  unsigned NumMembers = MN.size();
+  void *Mem = C.Allocate(totalSizeToAlloc<Expr *>(NumMembers * 2));
+  auto *Clause = new (Mem) OMPTvmStructInfoClause(StartLoc, LParenLoc, EndLoc, NumMembers);
+  Clause->setVarRefs(MN);
+  Clause->setTvmMemberSizes(MS);
+  return Clause;
+}
+
+OMPTvmStructInfoClause *OMPTvmStructInfoClause::CreateEmpty(const ASTContext &C, unsigned N) {
+
+  void *Mem = C.Allocate(totalSizeToAlloc<Expr *>(N * 2));
+  return new (Mem) OMPTvmStructInfoClause(N);
 }
 
 OMPFlushClause *OMPFlushClause::Create(const ASTContext &C,
@@ -2109,6 +2155,47 @@ void OMPClausePrinter::VisitOMPAllocateClause(OMPAllocateClause *Node) {
   } else {
     VisitOMPClauseList(Node, '(');
   }
+  OS << ")";
+}
+void OMPClausePrinter::VisitOMPTvmArrSizeClause(OMPTvmArrSizeClause *Node) {
+    OS << "tvm_arr_size(";
+
+    ArrayRef<Expr *> Vars(Node->varlists().begin(), llvm::size(Node->varlists()));
+    ArrayRef<Expr *> SizeExprs = Node->getSizeExprs();
+
+    for (unsigned i = 0, e = Vars.size(); i < e; ++i) {
+        if (i != 0)
+            OS << ", ";
+        // 변수 출력
+        Vars[i]->printPretty(OS, nullptr, Policy);
+        // 크기 표현식 출력
+        OS << "[";
+        SizeExprs[i]->printPretty(OS, nullptr, Policy);
+        OS << "]";
+    }
+
+    OS << ")";
+}
+
+void OMPClausePrinter::VisitOMPTvmStructInfoClause(OMPTvmStructInfoClause *Node) {
+  OS << "struct_info(";
+    
+  // 멤버 이름, 멤버 크기 출력
+  ArrayRef<Expr *> MemberNames(Node->varlists().begin(), llvm::size(Node->varlists()));
+  ArrayRef<Expr *> MemberSizes = Node->getTvmMemberSizes();
+    
+  for (unsigned i = 0, e = MemberNames.size(); i < e; ++i) {
+      if (i != 0)
+          OS << ", ";
+      OS << ", ";
+      // 멤버 이름 출력
+      MemberNames[i]->printPretty(OS, nullptr, Policy);
+      OS << "[";
+      MemberSizes[i]->printPretty(OS, nullptr, Policy);
+      OS << "]";
+
+  }
+  
   OS << ")";
 }
 
